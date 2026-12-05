@@ -1,0 +1,6 @@
+# The local configuration holds this machine's paths and ports.
+/hub.json
+
+# Build output.
+/*.exe
+/dist/
