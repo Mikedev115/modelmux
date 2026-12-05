@@ -71,6 +71,23 @@ Keys live in environment variables named by `token_env`, so `hub.json` stays
 safe to copy. Rotating a key means restarting the hub — there is no revocation
 while it runs.
 
+### The command line
+
+The `modelmux` binary is also the configuration tool, and it is a local tool:
+it reads and writes `hub.json` with the permission of the person running it,
+and it calls the hub's admin routes for a live backend change. It adds no
+network surface of its own.
+
+- It never prints a token, never takes one from a file, and finds one from the
+  environment the configuration names. `-token` exists but puts the value in
+  the process list and in shell history; the environment is the intended path.
+- A live change goes through the same admin routes the Backends page uses, so a
+  key without `admin` cannot make it, and a hub with no keys on loopback lets
+  this machine make it.
+- A TLS hub on loopback is trusted even with a self-signed certificate, because
+  it is this machine talking to itself. A hub on another machine must present a
+  certificate the system trusts; the CLI offers no way to skip that check.
+
 ### What leaves the machine
 
 - Provider keys are read from this machine's environment and never sent to a

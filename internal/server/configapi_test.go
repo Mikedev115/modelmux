@@ -109,7 +109,7 @@ func TestConfigPageNeedsAdminScope(t *testing.T) {
 		t.Fatalf("admin key got %d: %s", rec.Code, rec.Body)
 	}
 	var view struct {
-		Backends []backendEntry `json:"backends"`
+		Backends []config.Entry `json:"backends"`
 		Defaults configDefaults `json:"defaults"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {

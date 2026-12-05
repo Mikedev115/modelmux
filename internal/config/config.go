@@ -399,7 +399,7 @@ func (c *Config) Normalize() error {
 		}
 	}
 
-	if len(c.Ollama) == 0 && len(c.LlamaCPP) == 0 && len(c.Nodes) == 0 && len(c.Anthropic) == 0 && len(c.Google) == 0 {
+	if c.BackendCount() == 0 {
 		return fmt.Errorf("no backends configured")
 	}
 	return nil

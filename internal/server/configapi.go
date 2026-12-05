@@ -20,17 +20,10 @@ const maxConfigBody = 1 << 20
 // has not answered in this long is not one to add.
 const testTimeout = 8 * time.Second
 
-// backendEntry is one line of the configuration as the page edits it: the kind
-// says which spec shape the rest is.
-type backendEntry struct {
-	Kind string          `json:"kind"`
-	Spec json.RawMessage `json:"spec"`
-}
-
 type configView struct {
 	Path     string         `json:"path"`
 	Bind     string         `json:"bind"`
-	Backends []backendEntry `json:"backends"`
+	Backends []config.Entry `json:"backends"`
 	Defaults configDefaults `json:"defaults"`
 }
 
@@ -60,38 +53,15 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "api_error", "no_config_file", "this hub was started without a configuration file")
 		return
 	}
-	out := configView{
+	writeJSON(w, configView{
 		Path:     path,
 		Bind:     cfg.Bind,
-		Backends: make([]backendEntry, 0),
+		Backends: cfg.Entries(),
 		Defaults: configDefaults{
 			OllamaBaseURL: "http://127.0.0.1:11434",
 			LlamaBinary:   `C:\tools\llama.cpp\llama-server.exe`,
 		},
-	}
-	add := func(kind string, spec any) {
-		raw, err := json.Marshal(spec)
-		if err != nil {
-			return
-		}
-		out.Backends = append(out.Backends, backendEntry{Kind: kind, Spec: raw})
-	}
-	for _, v := range cfg.Ollama {
-		add("ollama", v)
-	}
-	for _, v := range cfg.LlamaCPP {
-		add("llamacpp", v)
-	}
-	for _, v := range cfg.Nodes {
-		add("node", v)
-	}
-	for _, v := range cfg.Anthropic {
-		add("anthropic", v)
-	}
-	for _, v := range cfg.Google {
-		add("google", v)
-	}
-	writeJSON(w, out)
+	})
 }
 
 // backendSave adds or replaces one entry and applies it. The name is the
@@ -103,7 +73,7 @@ func (s *Server) backendSave(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", err.Error())
 		return
 	}
-	err = s.saveConfig(func(c *config.Config) error { return upsertBackend(c, body.Kind, body.Spec) })
+	err = s.saveConfig(func(c *config.Config) error { return c.UpsertBackend(body.Kind, body.Spec) })
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
 		return
@@ -114,11 +84,11 @@ func (s *Server) backendSave(w http.ResponseWriter, r *http.Request) {
 // backendDelete removes one entry and applies the rest.
 func (s *Server) backendDelete(w http.ResponseWriter, r *http.Request) {
 	kind, name := r.PathValue("kind"), r.PathValue("name")
-	err := s.saveConfig(func(c *config.Config) error { return removeBackend(c, kind, name) })
+	err := s.saveConfig(func(c *config.Config) error { return c.RemoveBackend(kind, name) })
 	switch {
-	case errors.Is(err, errNoSuchBackend):
+	case errors.Is(err, config.ErrNoSuchBackend):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "no_such_backend", err.Error())
-	case errors.Is(err, errLastBackend):
+	case errors.Is(err, config.ErrLastBackend):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "last_backend", err.Error())
 	case err != nil:
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
@@ -213,154 +183,9 @@ func (s *Server) saveConfig(mutate func(*config.Config) error) error {
 	return nil
 }
 
-// errNoSuchBackend is a delete of something the configuration does not hold.
-var errNoSuchBackend = errors.New("no backend has that kind and name")
-
-// errLastBackend refuses the delete that would leave the hub with nothing to
-// serve. It has its own code so the page can say why in the reader's language
-// instead of echoing this sentence.
-var errLastBackend = errors.New("the last backend cannot be removed: a hub with no backend cannot serve")
-
-// upsertBackend writes spec into the list for its kind, replacing the entry
-// with the same name if there is one.
-func upsertBackend(c *config.Config, kind string, spec json.RawMessage) error {
-	switch kind {
-	case "ollama":
-		var v config.OllamaSpec
-		if err := json.Unmarshal(spec, &v); err != nil {
-			return fmt.Errorf("ollama: %w", err)
-		}
-		for i := range c.Ollama {
-			if c.Ollama[i].Name == v.Name {
-				c.Ollama[i] = v
-				return nil
-			}
-		}
-		c.Ollama = append(c.Ollama, v)
-	case "llamacpp":
-		var v config.LlamaCPPSpec
-		if err := json.Unmarshal(spec, &v); err != nil {
-			return fmt.Errorf("llamacpp: %w", err)
-		}
-		for i := range c.LlamaCPP {
-			if c.LlamaCPP[i].Name == v.Name {
-				c.LlamaCPP[i] = v
-				return nil
-			}
-		}
-		c.LlamaCPP = append(c.LlamaCPP, v)
-	case "node":
-		var v config.NodeSpec
-		if err := json.Unmarshal(spec, &v); err != nil {
-			return fmt.Errorf("node: %w", err)
-		}
-		for i := range c.Nodes {
-			if c.Nodes[i].Name == v.Name {
-				c.Nodes[i] = v
-				return nil
-			}
-		}
-		c.Nodes = append(c.Nodes, v)
-	case "anthropic":
-		var v config.AnthropicSpec
-		if err := json.Unmarshal(spec, &v); err != nil {
-			return fmt.Errorf("anthropic: %w", err)
-		}
-		for i := range c.Anthropic {
-			if c.Anthropic[i].Name == v.Name {
-				c.Anthropic[i] = v
-				return nil
-			}
-		}
-		c.Anthropic = append(c.Anthropic, v)
-	case "google":
-		var v config.GoogleSpec
-		if err := json.Unmarshal(spec, &v); err != nil {
-			return fmt.Errorf("google: %w", err)
-		}
-		for i := range c.Google {
-			if c.Google[i].Name == v.Name {
-				c.Google[i] = v
-				return nil
-			}
-		}
-		c.Google = append(c.Google, v)
-	default:
-		return fmt.Errorf("%q is not a backend kind", kind)
-	}
-	return nil
-}
-
-// removeBackend drops the entry with this kind and name. It is a refusal, not
-// a silent success, when there is nothing to drop.
-func removeBackend(c *config.Config, kind, name string) error {
-	found := false
-	switch kind {
-	case "ollama":
-		out := make([]config.OllamaSpec, 0, len(c.Ollama))
-		for _, v := range c.Ollama {
-			if v.Name == name {
-				found = true
-				continue
-			}
-			out = append(out, v)
-		}
-		c.Ollama = out
-	case "llamacpp":
-		out := make([]config.LlamaCPPSpec, 0, len(c.LlamaCPP))
-		for _, v := range c.LlamaCPP {
-			if v.Name == name {
-				found = true
-				continue
-			}
-			out = append(out, v)
-		}
-		c.LlamaCPP = out
-	case "node":
-		out := make([]config.NodeSpec, 0, len(c.Nodes))
-		for _, v := range c.Nodes {
-			if v.Name == name {
-				found = true
-				continue
-			}
-			out = append(out, v)
-		}
-		c.Nodes = out
-	case "anthropic":
-		out := make([]config.AnthropicSpec, 0, len(c.Anthropic))
-		for _, v := range c.Anthropic {
-			if v.Name == name {
-				found = true
-				continue
-			}
-			out = append(out, v)
-		}
-		c.Anthropic = out
-	case "google":
-		out := make([]config.GoogleSpec, 0, len(c.Google))
-		for _, v := range c.Google {
-			if v.Name == name {
-				found = true
-				continue
-			}
-			out = append(out, v)
-		}
-		c.Google = out
-	default:
-		return fmt.Errorf("%q is not a backend kind", kind)
-	}
-	if !found {
-		return errNoSuchBackend
-	}
-	if len(c.Ollama)+len(c.LlamaCPP)+len(c.Nodes)+len(c.Anthropic)+len(c.Google) == 0 {
-		return errLastBackend
-	}
-	return nil
-}
-
 // readEntry decodes one backend entry from the request body.
-func readEntry(w http.ResponseWriter, r *http.Request) (backendEntry, error) {
-	var body backendEntry
+func readEntry(w http.ResponseWriter, r *http.Request) (config.Entry, error) {
+	var body config.Entry
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConfigBody))
 	if err := dec.Decode(&body); err != nil {
 		return body, fmt.Errorf("the entry is not valid JSON: %w", err)

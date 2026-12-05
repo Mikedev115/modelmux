@@ -7,7 +7,7 @@ modelmux nodes on your network, and API providers as a declared backup.
 Point any OpenAI client (Aetox included) at `http://<this-machine>:11435/v1`
 and it sees every model you can serve, under one address and one key per client.
 
-Status: 0.2.0. The Ollama path is exercised end to end on Windows against
+Status: 0.3.0. The Ollama path is exercised end to end on Windows against
 Ollama 0.33.2. The llama.cpp path is covered by tests with a fake process; it
 has not been run against a real `llama-server.exe` on this machine. The
 Anthropic and Google adapters are covered by tests against recorded shapes;
@@ -58,11 +58,39 @@ curl.exe -N -X POST http://127.0.0.1:11435/v1/chat/completions `
   -d '{\"model\":\"qwen3:4b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"say ok\"}]}'
 ```
 
+Instead of copying the example, `modelmux init` writes the same one-backend
+configuration in one step (Ollama on this machine, loopback bind).
+
+## Command line
+
+The binary is also the tool that configures the hub, so a script or an AI agent
+can set it up without the web UI. Every command takes `-json` and answers one
+object on stdout, with exit codes a caller branches on (0 ok, 1 failed, 2
+usage, 3 invalid configuration, 4 auth refused).
+
+| command | what it does |
+|:--|:--|
+| `modelmux` / `modelmux serve` | start the hub (the default) |
+| `modelmux init` | write a starter `hub.json` |
+| `modelmux validate` | check the file |
+| `modelmux doctor` | build every backend, probe it, list missing GGUFs |
+| `modelmux backends list\|add\|rm\|test` | one entry at a time, a running hub applies it live |
+| `modelmux keys list\|add\|rm` | the credentials clients present |
+| `modelmux routes list\|add\|rm` | which candidates serve a model name |
+| `modelmux status` / `modelmux models` | what the running hub serves / what a client sees |
+
+Backends are applied through the hub's own admin routes when one is answering,
+so a change lands without a restart and rewrites the same `hub.json`. Keys and
+routes are read when the hub starts: their commands write the file and report
+`restart_required`. An admin token is found from the environment named in the
+configuration; it is never written anywhere. The full reference is
+[`docs/cli.md`](docs/cli.md).
+
 ## Configuration (`hub.json`)
 
 | key | meaning |
 |:--|:--|
-| `bind` | listen address, default `127.0.0.1:11435`. A non-loopback bind **requires** a key |
+| `bind` | listen address, default `127.0.0.1:11435`. A non-loopback bind **requires** `token_env` to be set |
 | `tls_cert`, `tls_key` | serve HTTPS; set both or neither. A non-loopback bind without them is refused |
 | `allow_plaintext` | accept a non-loopback bind without TLS — only behind a tunnel that already encrypts. Prints a warning |
 | `token_env` | environment variable holding the single bearer token, default `MODELMUX_TOKEN` |
@@ -187,6 +215,14 @@ is deliberately not covered. In short:
 - A route that may fall back to something another machine serves is named in a
   warning at startup.
 
+## For AI agents
+
+`AGENTS.md` is the repo guide, and [`docs/agents.md`](docs/agents.md) is the
+configuration playbook written for an agent: the golden path from an empty
+folder to a serving hub, one entry per backend kind, every `hub.json` field
+with its default and rule, the exact error sentences and their fixes, and the
+"will not do" list. The command reference is [`docs/cli.md`](docs/cli.md).
+
 ## Using it from Aetox
 
 Add an `openai-compatible` provider with base URL `http://<machine>:11435/v1`
@@ -215,6 +251,8 @@ the two routes it already calls.
 - The web UI polls `/hub/v1/state` every three seconds while its tab is
   visible, and does not redraw when nothing changed, so an open tab is cheap.
 - No auto-discovery: backends are listed in `hub.json`.
+- Keys and routes are not live-editable: their commands write `hub.json` and
+  report `restart_required`. Backends are applied live through the hub.
 - GitHub Actions runs `go vet` and the tests on Linux, macOS and Windows, and builds static binaries for five targets; a `v*` tag publishes them with a `SHA256SUMS.txt`. There is no licence file yet.
 
 ## Later
