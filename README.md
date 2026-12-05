@@ -215,7 +215,7 @@ the two routes it already calls.
 - The web UI polls `/hub/v1/state` every three seconds while its tab is
   visible, and does not redraw when nothing changed, so an open tab is cheap.
 - No auto-discovery: backends are listed in `hub.json`.
-- No CI, no licence file and no prebuilt binaries yet.
+- GitHub Actions runs `go vet` and the tests on Linux, macOS and Windows, and builds static binaries for five targets; a `v*` tag publishes them with a `SHA256SUMS.txt`. There is no licence file yet.
 
 ## Later
 
@@ -223,4 +223,3 @@ the two routes it already calls.
 - `/v1/embeddings` and `/v1/completions` pass-through.
 - Tool-call translation for the adapters, when a client needs it.
 - autocert, for a hub with a real domain name.
-- Static binaries and GitHub Actions.
