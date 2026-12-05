@@ -1,17 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mikedev115/modelmux/internal/backend"
+	"github.com/Mikedev115/modelmux/internal/config"
 )
 
 type fakeBackend struct {
@@ -205,5 +209,426 @@ func TestHealthHasNoAuth(t *testing.T) {
 	s, _ := newTestServer("sesame")
 	if rec := do(t, s, http.MethodGet, "/healthz", "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("%d", rec.Code)
+	}
+}
+
+func TestDuplicateModelIDAcrossBackendsIsReported(t *testing.T) {
+	a := &fakeBackend{name: "a", ids: map[string]bool{"m": true}, models: []backend.ModelInfo{{ID: "m", Backend: "a"}}}
+	b := &fakeBackend{name: "b", ids: map[string]bool{"m": true}, models: []backend.ModelInfo{{ID: "m", Backend: "b"}}}
+	s := New([]backend.Backend{a, b}, "", "test")
+
+	rec := do(t, s, http.MethodGet, "/v1/models", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("models: %d", rec.Code)
+	}
+	var list struct {
+		Data []struct {
+			ID      string `json:"id"`
+			OwnedBy string `json:"owned_by"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Data) != 1 || list.Data[0].OwnedBy != "a" {
+		t.Fatalf("models = %+v, want one entry owned by the first backend", list.Data)
+	}
+
+	rec = do(t, s, http.MethodGet, "/hub/v1/state", "", "")
+	var state struct {
+		Conflicts []struct {
+			ID      string `json:"id"`
+			Kept    string `json:"kept"`
+			Dropped string `json:"dropped"`
+		} `json:"conflicts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Conflicts) != 1 || state.Conflicts[0].ID != "m" || state.Conflicts[0].Kept != "a" || state.Conflicts[0].Dropped != "b" {
+		t.Fatalf("conflicts = %+v, want m kept by a and dropped from b", state.Conflicts)
+	}
+}
+
+// chunkThenFail streams one event and then breaks, which is what a backend
+// does when the model dies mid-answer.
+type chunkThenFail struct{ sent bool }
+
+func (c *chunkThenFail) Read(p []byte) (int, error) {
+	if c.sent {
+		return 0, io.ErrUnexpectedEOF
+	}
+	c.sent = true
+	return copy(p, "data: {\"x\":1}\n\n"), nil
+}
+
+func (c *chunkThenFail) Close() error { return nil }
+
+func routeFixture(t *testing.T) (*Server, *int) {
+	t.Helper()
+	dead := &fakeBackend{
+		name: "dead", ids: map[string]bool{"a": true},
+		models: []backend.ModelInfo{{ID: "a", Backend: "dead"}},
+		open: func(context.Context, string, []byte) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		},
+	}
+	seconded := 0
+	live := &fakeBackend{
+		name: "live", ids: map[string]bool{"b": true},
+		models: []backend.ModelInfo{{ID: "b", Backend: "live"}},
+		open: func(_ context.Context, id string, body []byte) (*http.Response, error) {
+			seconded++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"from live"}}]}`)),
+			}, nil
+		},
+	}
+	return New([]backend.Backend{dead, live}, "", "test"), &seconded
+}
+
+func TestRouteFallsBackOnStartFailure(t *testing.T) {
+	s, _ := routeFixture(t)
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"a", "b"}, On: []string{"start_failed"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, body = %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "from live") {
+		t.Fatalf("body = %s, want the second candidate's answer", rec.Body)
+	}
+}
+
+func TestRouteDoesNotFallBackWithoutPolicy(t *testing.T) {
+	s, seconded := routeFixture(t)
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"a", "b"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("code = %d, want 502: an empty on says never", rec.Code)
+	}
+	if *seconded != 0 {
+		t.Fatalf("second candidate was called %d times, want 0", *seconded)
+	}
+}
+
+func TestNoSwitchAfterFirstByte(t *testing.T) {
+	broken := &fakeBackend{
+		name: "broken", ids: map[string]bool{"a": true},
+		models: []backend.ModelInfo{{ID: "a", Backend: "broken"}},
+		open: func(context.Context, string, []byte) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       &chunkThenFail{},
+			}, nil
+		},
+	}
+	seconded := 0
+	live := &fakeBackend{
+		name: "live", ids: map[string]bool{"b": true},
+		models: []backend.ModelInfo{{ID: "b", Backend: "live"}},
+		open: func(context.Context, string, []byte) (*http.Response, error) {
+			seconded++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+		},
+	}
+	s := New([]backend.Backend{broken, live}, "", "test")
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"a", "b"}, On: []string{"start_failed", "http_error"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"q","stream":true,"messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"x":1`) {
+		t.Fatalf("body = %q, want the part the first backend sent", rec.Body)
+	}
+	if seconded != 0 {
+		t.Fatalf("second candidate was called %d times after the stream began, want 0", seconded)
+	}
+}
+
+type budgetFake struct{ *fakeBackend }
+
+func (budgetFake) Budget() (int, int) { return 4000, 8000 }
+
+func TestChatSetsBackendHeader(t *testing.T) {
+	s, _ := newTestServer("")
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"m1","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-Modelmux-Backend"); got != "fake" {
+		t.Fatalf("X-Modelmux-Backend = %q, want the backend that answered", got)
+	}
+}
+
+func TestStateReportsBudgetAndRoutes(t *testing.T) {
+	fb := &fakeBackend{name: "gpu", ids: map[string]bool{"m1": true}, models: []backend.ModelInfo{{ID: "m1", Backend: "gpu"}}}
+	s := New([]backend.Backend{budgetFake{fb}}, "", "test")
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"m1"}, On: []string{"start_failed"}}})
+
+	rec := do(t, s, http.MethodGet, "/hub/v1/state", "", "")
+	var state struct {
+		Backends []struct {
+			Name     string `json:"name"`
+			BudgetMB int    `json:"budget_mb"`
+			UsedMB   int    `json:"used_mb"`
+		} `json:"backends"`
+		Routes []struct {
+			Model string   `json:"model"`
+			Chain []string `json:"chain"`
+		} `json:"routes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Backends) != 1 || state.Backends[0].BudgetMB != 8000 || state.Backends[0].UsedMB != 4000 {
+		t.Fatalf("backends = %+v, want the declared budget reported", state.Backends)
+	}
+	if len(state.Routes) != 1 || state.Routes[0].Model != "q" || len(state.Routes[0].Chain) != 1 {
+		t.Fatalf("routes = %+v, want the route table reported", state.Routes)
+	}
+}
+
+func jsonBackend(name, id, text string) *fakeBackend {
+	return &fakeBackend{
+		name:   name,
+		ids:    map[string]bool{id: true},
+		models: []backend.ModelInfo{{ID: id, Backend: name}},
+		open: func(context.Context, string, []byte) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"` + text + `"}}]}`)),
+			}, nil
+		},
+	}
+}
+
+func TestKeyScopeBlocksRemoteBackends(t *testing.T) {
+	local := jsonBackend("gpu", "m", "local answer")
+	cloud := jsonBackend("cloud", "c", "cloud answer")
+	s := New([]backend.Backend{local, backend.Remote(cloud)}, "", "test")
+	s.SetKeys([]Key{{Name: "mine", Token: "k1"}})
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"c"}, On: []string{"start_failed"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("code = %d, want 403 for a local key reaching a remote backend", rec.Code)
+	}
+
+	rec = do(t, s, http.MethodGet, "/v1/models", "k1", "")
+	if strings.Contains(rec.Body.String(), `"c"`) {
+		t.Fatalf("models = %s, want the remote model hidden from a local key", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"m"`) {
+		t.Fatalf("models = %s, want the local model listed", rec.Body)
+	}
+}
+
+func TestKeyScopeAllowsRemoteWhenDeclared(t *testing.T) {
+	local := jsonBackend("gpu", "m", "local answer")
+	cloud := jsonBackend("cloud", "c", "cloud answer")
+	s := New([]backend.Backend{local, backend.Remote(cloud)}, "", "test")
+	s.SetKeys([]Key{{Name: "mine", Token: "k1", Scope: []string{"remote"}}})
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"c"}, On: []string{"start_failed"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, body = %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "cloud answer") {
+		t.Fatalf("body = %s, want the remote backend's answer", rec.Body)
+	}
+
+	rec = do(t, s, http.MethodGet, "/v1/models", "k1", "")
+	if !strings.Contains(rec.Body.String(), `"c"`) {
+		t.Fatalf("models = %s, want the remote model listed for a remote key", rec.Body)
+	}
+}
+
+func TestLegacyTokenIsALocalKey(t *testing.T) {
+	local := jsonBackend("gpu", "m", "local answer")
+	cloud := jsonBackend("cloud", "c", "cloud answer")
+	s := New([]backend.Backend{local, backend.Remote(cloud)}, "sesame", "test")
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"c"}}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "sesame", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("code = %d: the single token is a local key", rec.Code)
+	}
+	rec = do(t, s, http.MethodPost, "/v1/chat/completions", "sesame", `{"model":"m","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want the local model served to the single token", rec.Code)
+	}
+}
+
+func TestRateLimitRefusesAndSaysWhenToRetry(t *testing.T) {
+	s, _ := newTestServer("")
+	s.SetKeys([]Key{{Name: "limited", Token: "k1", RPM: 1}})
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"m1","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first request: %d, body = %s", rec.Code, rec.Body)
+	}
+	rec = do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"m1","messages":[]}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request: %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got == "" {
+		t.Fatal("Retry-After is missing, so a client cannot know when to try again")
+	}
+}
+
+func TestLimiterRefillsOverTime(t *testing.T) {
+	now := time.Unix(0, 0)
+	l := &limiter{rate: 1, burst: 1, tokens: 1, last: now, now: func() time.Time { return now }}
+	if wait := l.take(); wait != 0 {
+		t.Fatalf("wait = %v, want the token that was there", wait)
+	}
+	if wait := l.take(); wait <= 0 {
+		t.Fatalf("wait = %v, want a refusal while the bucket is empty", wait)
+	}
+	now = now.Add(time.Second)
+	if wait := l.take(); wait != 0 {
+		t.Fatalf("wait = %v, want the token a second refills", wait)
+	}
+}
+
+func TestServerAnswersOverTLS(t *testing.T) {
+	s, _ := newTestServer("")
+	ts := httptest.NewTLSServer(s.Handler())
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz over tls: %d", resp.StatusCode)
+	}
+	resp2, err := ts.Client().Get(ts.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("models over tls: %d", resp2.StatusCode)
+	}
+}
+
+func TestAuthLockoutAfterWrongKeys(t *testing.T) {
+	s, _ := newTestServer("sesame")
+	s.guard = newFailureGuard(2, time.Minute)
+
+	for i := 0; i < 2; i++ {
+		if rec := do(t, s, http.MethodGet, "/v1/models", "wrong", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong key %d: %d, want 401", i, rec.Code)
+		}
+	}
+	rec := do(t, s, http.MethodGet, "/v1/models", "wrong", "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("past the limit: %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("Retry-After is missing, so a caller cannot know when to stop")
+	}
+	if rec := do(t, s, http.MethodGet, "/v1/models", "sesame", ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("a right key while blocked: %d, want 429", rec.Code)
+	}
+
+	s.guard.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	if rec := do(t, s, http.MethodGet, "/v1/models", "sesame", ""); rec.Code != http.StatusOK {
+		t.Fatalf("after the window: %d, want 200", rec.Code)
+	}
+}
+
+func TestAuthLockoutForgetsOnASuccess(t *testing.T) {
+	s, _ := newTestServer("sesame")
+	s.guard = newFailureGuard(2, time.Minute)
+
+	if rec := do(t, s, http.MethodGet, "/v1/models", "wrong", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("first wrong key: %d", rec.Code)
+	}
+	if rec := do(t, s, http.MethodGet, "/v1/models", "sesame", ""); rec.Code != http.StatusOK {
+		t.Fatalf("right key: %d", rec.Code)
+	}
+	for i := 0; i < 2; i++ {
+		if rec := do(t, s, http.MethodGet, "/v1/models", "wrong", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong key %d after a success: %d, want 401, the count was reset", i, rec.Code)
+		}
+	}
+}
+
+func TestReadRoutesShareALimitThatTheUIPollFitsIn(t *testing.T) {
+	old := readPerMinute
+	readPerMinute = 2
+	defer func() { readPerMinute = old }()
+
+	s, _ := newTestServer("k1")
+	for i := 0; i < 2; i++ {
+		if rec := do(t, s, http.MethodGet, "/v1/models", "k1", ""); rec.Code != http.StatusOK {
+			t.Fatalf("read %d: %d", i, rec.Code)
+		}
+	}
+	rec := do(t, s, http.MethodGet, "/hub/v1/state", "k1", "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("past the read limit: %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("Retry-After is missing")
+	}
+	// The chat bucket is separate: a page polling the state must not spend it.
+	if rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"m1","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("chat while reads are limited: %d, body = %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAuditLineNamesTheKeyAndNeverItsValue(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+
+	s, _ := newTestServer("")
+	s.SetKeys([]Key{{Name: "laptop", Token: "k-secret-value"}})
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k-secret-value", `{"model":"m1","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat: %d", rec.Code)
+	}
+
+	line := buf.String()
+	for _, want := range []string{"msg=request", "key=laptop", "backend=fake", "status=200", "ms="} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("log = %q, want it to carry %q", line, want)
+		}
+	}
+	if strings.Contains(line, "k-secret-value") {
+		t.Fatalf("log = %q, the key itself must never be written", line)
+	}
+}
+
+func TestDailyLimitCoversRemoteBackends(t *testing.T) {
+	local := jsonBackend("gpu", "m", "local answer")
+	cloud := jsonBackend("cloud", "c", "cloud answer")
+	s := New([]backend.Backend{local, backend.Remote(cloud)}, "", "test")
+	s.SetKeys([]Key{{Name: "phone", Token: "k1", Scope: []string{"local", "remote"}, DailyRequests: 1}})
+	s.SetRoutes([]config.Route{{Model: "q", Chain: []string{"c"}}})
+
+	if rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"q","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("first remote request: %d, body = %s", rec.Code, rec.Body)
+	}
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"q","messages":[]}`)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "daily_limit") {
+		t.Fatalf("second remote request: %d, body = %s, want the daily ceiling", rec.Code, rec.Body)
+	}
+	// Local models are not what the ceiling protects.
+	if rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"m","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("local request: %d, body = %s", rec.Code, rec.Body)
 	}
 }

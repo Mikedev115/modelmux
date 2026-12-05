@@ -4,3 +4,7 @@
 # Build output.
 /*.exe
 /dist/
+/bin/
+
+# A local run's output, when the hub is started by a script.
+/*.log

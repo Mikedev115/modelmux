@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -87,7 +88,7 @@ func TestLlamaCPPStartsOnFirstUseThenStopsWhenIdle(t *testing.T) {
 	defer ts.Close()
 	m := testModel(t, "m1")
 	m.Port = portOf(t, ts.URL)
-	b := NewLlamaCPP("gpu", "llama-server", 50*time.Millisecond, 2*time.Second, []config.LlamaModel{m})
+	b := NewLlamaCPP("gpu", "llama-server", 50*time.Millisecond, 2*time.Second, 0, []config.LlamaModel{m})
 
 	var calls atomic.Int32
 	var mu sync.Mutex
@@ -129,7 +130,7 @@ func TestLlamaCPPDoesNotStopWhileRequestInFlight(t *testing.T) {
 	defer ts.Close()
 	m := testModel(t, "m1")
 	m.Port = portOf(t, ts.URL)
-	b := NewLlamaCPP("gpu", "llama-server", 50*time.Millisecond, 2*time.Second, []config.LlamaModel{m})
+	b := NewLlamaCPP("gpu", "llama-server", 50*time.Millisecond, 2*time.Second, 0, []config.LlamaModel{m})
 	p := newFakeProc()
 	b.spawn = func(string, []string) (Process, error) { return p, nil }
 
@@ -153,7 +154,7 @@ func TestLlamaCPPDoesNotStopWhileRequestInFlight(t *testing.T) {
 func TestLlamaCPPStartFailureIsReported(t *testing.T) {
 	m := testModel(t, "m1")
 	m.Port = 18099
-	b := NewLlamaCPP("gpu", "llama-server", time.Minute, time.Second, []config.LlamaModel{m})
+	b := NewLlamaCPP("gpu", "llama-server", time.Minute, time.Second, 0, []config.LlamaModel{m})
 	b.spawn = func(string, []string) (Process, error) { return nil, fmt.Errorf("boom") }
 	if _, err := b.OpenChat(context.Background(), "m1", []byte(`{}`)); err == nil {
 		t.Fatal("want an error when the process cannot start")
@@ -161,7 +162,7 @@ func TestLlamaCPPStartFailureIsReported(t *testing.T) {
 }
 
 func TestLlamaCPPUnknownModel(t *testing.T) {
-	b := NewLlamaCPP("gpu", "x", time.Minute, time.Second, nil)
+	b := NewLlamaCPP("gpu", "x", time.Minute, time.Second, 0, nil)
 	if _, err := b.OpenChat(context.Background(), "nope", nil); err != ErrUnknownModel {
 		t.Fatalf("err = %v", err)
 	}
@@ -170,7 +171,7 @@ func TestLlamaCPPUnknownModel(t *testing.T) {
 func TestLlamaCPPListsConfiguredModel(t *testing.T) {
 	m := testModel(t, "m1")
 	m.Ctx = 8192
-	b := NewLlamaCPP("gpu", "x", time.Minute, time.Second, []config.LlamaModel{m})
+	b := NewLlamaCPP("gpu", "x", time.Minute, time.Second, 0, []config.LlamaModel{m})
 	models, err := b.Models(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +189,7 @@ func TestLlamaCPPArgsComeFromConfig(t *testing.T) {
 	m.Ctx = 4096
 	m.NGL = 99
 	m.Args = []string{"-fa"}
-	b := NewLlamaCPP("gpu", "llama-server", time.Minute, time.Second, []config.LlamaModel{m})
+	b := NewLlamaCPP("gpu", "llama-server", time.Minute, time.Second, 0, []config.LlamaModel{m})
 	args := b.entries["m1"].args()
 	want := []string{"-m", m.Path, "--host", "127.0.0.1", "--port", "18080", "-c", "4096", "-ngl", "99", "-fa"}
 	if len(args) != len(want) {
@@ -198,5 +199,97 @@ func TestLlamaCPPArgsComeFromConfig(t *testing.T) {
 		if args[i] != want[i] {
 			t.Fatalf("args = %q, want %q", args, want)
 		}
+	}
+}
+
+func TestLlamaCPPKeepsWithinBudget(t *testing.T) {
+	ts := fakeServer(t)
+	defer ts.Close()
+	port := portOf(t, ts.URL)
+	a := testModel(t, "a")
+	a.Port, a.RAMMB = port, 4000
+	c := testModel(t, "c")
+	c.Port, c.RAMMB = port, 4000
+	b := NewLlamaCPP("gpu", "llama-server", time.Hour, 2*time.Second, 6000, []config.LlamaModel{a, c})
+
+	var mu sync.Mutex
+	var procs []*fakeProc
+	b.spawn = func(string, []string) (Process, error) {
+		p := newFakeProc()
+		mu.Lock()
+		procs = append(procs, p)
+		mu.Unlock()
+		return p, nil
+	}
+	chat := func(id string) {
+		resp, err := b.OpenChat(context.Background(), id, []byte(`{"model":"`+id+`"}`))
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	alive := func(i int) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return i < len(procs) && !procs[i].killed.Load()
+	}
+
+	chat("a")
+	chat("c")
+	if alive(0) || !alive(1) {
+		t.Fatalf("a should have been stopped to make room for c (spawns=%d)", len(procs))
+	}
+	chat("a")
+	if alive(1) || !alive(2) {
+		t.Fatalf("c should have been stopped to make room for a (spawns=%d)", len(procs))
+	}
+	if used, total := b.Budget(); used != 4000 || total != 6000 {
+		t.Fatalf("budget = %d/%d MB, want 4000/6000", used, total)
+	}
+}
+
+func TestLlamaCPPRefusesModelLargerThanBudget(t *testing.T) {
+	m := testModel(t, "big")
+	m.Port, m.RAMMB = 18080, 20000
+	b := NewLlamaCPP("gpu", "llama-server", time.Hour, time.Second, 8000, []config.LlamaModel{m})
+	var spawned atomic.Bool
+	b.spawn = func(string, []string) (Process, error) {
+		spawned.Store(true)
+		return newFakeProc(), nil
+	}
+
+	_, err := b.OpenChat(context.Background(), "big", []byte(`{}`))
+	if !errors.Is(err, ErrNoBudget) {
+		t.Fatalf("err = %v, want ErrNoBudget", err)
+	}
+	if spawned.Load() {
+		t.Fatal("a model larger than the budget must not be spawned")
+	}
+}
+
+func TestLlamaCPPDoesNotEvictWhileInFlight(t *testing.T) {
+	ts := fakeServer(t)
+	defer ts.Close()
+	port := portOf(t, ts.URL)
+	a := testModel(t, "a")
+	a.Port, a.RAMMB = port, 4000
+	c := testModel(t, "c")
+	c.Port, c.RAMMB = port, 4000
+	b := NewLlamaCPP("gpu", "llama-server", time.Hour, 2*time.Second, 4000, []config.LlamaModel{a, c})
+	b.spawn = func(string, []string) (Process, error) { return newFakeProc(), nil }
+
+	held, err := b.OpenChat(context.Background(), "a", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The only model holding memory is being used, so the other one is
+	// refused instead of killing a request in flight.
+	if _, err := b.OpenChat(context.Background(), "c", []byte(`{}`)); !errors.Is(err, ErrNoBudget) {
+		t.Fatalf("err = %v, want ErrNoBudget", err)
+	}
+	_ = held.Body.Close()
+	if _, err := b.OpenChat(context.Background(), "c", []byte(`{}`)); err != nil {
+		t.Fatalf("after release: %v", err)
 	}
 }

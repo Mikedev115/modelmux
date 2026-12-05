@@ -65,7 +65,9 @@ func TestLoadRejectsBackendNameTwice(t *testing.T) {
 }
 
 func TestTokenRefusesOpenBindWithoutToken(t *testing.T) {
-	c, err := Load(write(t, `{"bind":"0.0.0.0:11435","ollama":[{"name":"local"}]}`))
+	// allow_plaintext is set so this test reaches the token rule: without TLS
+	// the loader refuses the bind before Token is ever asked.
+	c, err := Load(write(t, `{"bind":"0.0.0.0:11435","allow_plaintext":true,"ollama":[{"name":"local"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,5 +116,90 @@ func TestValidModelID(t *testing.T) {
 		if ValidModelID(s) {
 			t.Errorf("%q should be refused", s)
 		}
+	}
+}
+
+func TestBudgetRejectsModelLargerThanBudget(t *testing.T) {
+	_, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"llama-server","budget_mb":8000,"models":[{"id":"big","path":"/m/big.gguf","port":18080,"ram_mb":12000}]}]}`))
+	if err == nil || !strings.Contains(err.Error(), "budget_mb") {
+		t.Fatalf("err = %v, want a budget_mb refusal", err)
+	}
+}
+
+func TestBudgetRejectsNegativeValues(t *testing.T) {
+	if _, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"llama-server","budget_mb":-1,"models":[{"id":"m","path":"/m/a.gguf","port":18080}]}]}`)); err == nil || !strings.Contains(err.Error(), "budget_mb") {
+		t.Fatalf("err = %v, want a budget_mb refusal", err)
+	}
+	if _, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"llama-server","models":[{"id":"m","path":"/m/a.gguf","port":18080,"ram_mb":-5}]}]}`)); err == nil || !strings.Contains(err.Error(), "ram_mb") {
+		t.Fatalf("err = %v, want a ram_mb refusal", err)
+	}
+}
+
+func TestBudgetWarningsNameModelsWithoutBudget(t *testing.T) {
+	c, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"llama-server","models":[{"id":"a","path":"/m/a.gguf","port":18080},{"id":"b","path":"/m/b.gguf","port":18081}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := c.Warnings()
+	if len(w) != 1 || !strings.Contains(w[0], "budget_mb") {
+		t.Fatalf("warnings = %v, want one naming budget_mb", w)
+	}
+	c2, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"llama-server","budget_mb":8000,"models":[{"id":"a","path":"/m/a.gguf","port":18080},{"id":"b","path":"/m/b.gguf","port":18081}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c2.Warnings(); len(got) != 0 {
+		t.Fatalf("warnings with a budget = %v, want none", got)
+	}
+}
+
+func TestPrefixMustLookLikeANamespace(t *testing.T) {
+	if _, err := Load(write(t, `{"ollama":[{"name":"local","prefix":"desk"}]}`)); err == nil || !strings.Contains(err.Error(), "prefix") {
+		t.Fatalf("err = %v, want a prefix refusal", err)
+	}
+	_, err := Load(write(t, `{"ollama":[{"name":"local","prefix":"a:"}],"nodes":[{"name":"desk","base_url":"http://127.0.0.1:11436","prefix":"a:"}]}`))
+	if err == nil || !strings.Contains(err.Error(), "prefix") {
+		t.Fatalf("err = %v, want a duplicate-prefix refusal", err)
+	}
+}
+
+func TestNodeNormalize(t *testing.T) {
+	c, err := Load(write(t, `{"nodes":[{"name":"desk","base_url":"http://127.0.0.1:11436/","prefix":"desk:","key_env":"DESK_TOKEN"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Nodes[0].BaseURL; got != "http://127.0.0.1:11436" {
+		t.Fatalf("base_url = %q, want the trailing slash trimmed", got)
+	}
+	if _, err := Load(write(t, `{"nodes":[{"name":"desk","base_url":"127.0.0.1:11436"}]}`)); err == nil || !strings.Contains(err.Error(), "base_url") {
+		t.Fatalf("err = %v, want a base_url refusal", err)
+	}
+	if _, err := Load(write(t, `{"ollama":[{"name":"local"}],"nodes":[{"name":"local","base_url":"http://127.0.0.1:11436"}]}`)); err == nil || !strings.Contains(err.Error(), "is used by both") {
+		t.Fatalf("err = %v, want a duplicate-name refusal", err)
+	}
+}
+
+func TestTLSRefusesPlaintextBeyondLoopback(t *testing.T) {
+	if _, err := Load(write(t, `{"bind":"0.0.0.0:11435","ollama":[{"name":"local"}]}`)); err == nil || !strings.Contains(err.Error(), "clear text") {
+		t.Fatalf("err = %v, want a refusal naming clear text", err)
+	}
+	if _, err := Load(write(t, `{"bind":"0.0.0.0:11435","tls_cert":"c.pem","ollama":[{"name":"local"}]}`)); err == nil || !strings.Contains(err.Error(), "together") {
+		t.Fatalf("err = %v, want cert and key refused as a pair", err)
+	}
+	c, err := Load(write(t, `{"bind":"0.0.0.0:11435","allow_plaintext":true,"ollama":[{"name":"local"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range c.Warnings() {
+		if strings.Contains(w, "plain HTTP") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want one about plain HTTP", c.Warnings())
+	}
+	if _, err := Load(write(t, `{"bind":"0.0.0.0:11435","tls_cert":"c.pem","tls_key":"k.pem","ollama":[{"name":"local"}]}`)); err != nil {
+		t.Fatalf("cert and key together should load: %v", err)
 	}
 }

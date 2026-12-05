@@ -12,15 +12,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
-	"github.com/Mikedev115/modelmux/internal/backend"
 	"github.com/Mikedev115/modelmux/internal/config"
+	"github.com/Mikedev115/modelmux/internal/hub"
 	"github.com/Mikedev115/modelmux/internal/server"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -45,27 +46,56 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// listen is where this process binds. -addr overrides the configured bind
+	// for this run only: a save from the page writes the configuration, and a
+	// flag on the command line is not part of it.
+	listen := cfg.Bind
+	configured := cfg.Bind
 	if *addr != "" {
 		if _, _, err := net.SplitHostPort(*addr); err != nil {
 			return fmt.Errorf("addr %q: %w", *addr, err)
 		}
+		listen = *addr
 		cfg.Bind = *addr
+	}
+	for _, w := range cfg.Warnings() {
+		slog.Warn(w)
 	}
 	token, err := cfg.Token(os.Getenv)
 	if err != nil {
 		return err
 	}
+	cfg.Bind = configured
 
-	backends, err := buildBackends(cfg)
+	backends, err := hub.Build(cfg)
 	if err != nil {
 		return err
 	}
 
-	ln, err := net.Listen("tcp", cfg.Bind)
+	keys := make([]server.Key, 0, len(cfg.Keys))
+	for _, k := range cfg.Keys {
+		tok := os.Getenv(k.TokenEnv)
+		if tok == "" {
+			return fmt.Errorf("key %q: %s is empty", k.Name, k.TokenEnv)
+		}
+		keys = append(keys, server.Key{
+			Name:          k.Name,
+			Token:         tok,
+			Scope:         k.Scope,
+			RPM:           k.RPM,
+			DailyRequests: k.DailyRequests,
+			Admin:         slices.Contains(k.Scope, "admin"),
+		})
+	}
+
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.Bind, err)
+		return fmt.Errorf("listen %s: %w", listen, err)
 	}
 	srv := server.New(backends, token, version)
+	srv.SetRoutes(cfg.Routes)
+	srv.SetKeys(keys)
+	srv.SetConfig(*configPath, cfg)
 	slog.Info("modelmux listening",
 		"addr", ln.Addr().String(),
 		"auth", token != "",
@@ -78,7 +108,12 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- httpSrv.Serve(ln) }()
+	if cfg.TLSCert != "" {
+		slog.Info("tls enabled")
+		go func() { serveErr <- httpSrv.ServeTLS(ln, cfg.TLSCert, cfg.TLSKey) }()
+	} else {
+		go func() { serveErr <- httpSrv.Serve(ln) }()
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -98,33 +133,4 @@ func run() error {
 		_ = b.Close()
 	}
 	return nil
-}
-
-// buildBackends turns the configuration into backends. A llama.cpp model
-// whose file is not there is dropped with a warning instead of listed: a
-// phantom entry would show up in every client's model picker.
-func buildBackends(cfg *config.Config) ([]backend.Backend, error) {
-	var out []backend.Backend
-	for _, o := range cfg.Ollama {
-		out = append(out, backend.NewOllama(o.Name, o.BaseURL))
-	}
-	for _, l := range cfg.LlamaCPP {
-		models := make([]config.LlamaModel, 0, len(l.Models))
-		for _, m := range l.Models {
-			if _, err := os.Stat(m.Path); err != nil {
-				slog.Warn("model file missing, skipped", "backend", l.Name, "model", m.ID, "path", m.Path)
-				continue
-			}
-			models = append(models, m)
-		}
-		if len(models) == 0 {
-			slog.Warn("llamacpp backend skipped: no model file found", "backend", l.Name)
-			continue
-		}
-		out = append(out, backend.NewLlamaCPP(l.Name, l.Binary, l.Idle(), l.Start(), models))
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no backend is usable: check the model paths in %s", "hub.json")
-	}
-	return out, nil
 }

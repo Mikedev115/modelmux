@@ -10,6 +10,7 @@
       "binary": "C:\\tools\\llama.cpp\\llama-server.exe",
       "idle_timeout": "15m",
       "start_timeout": "2m",
+      "budget_mb": 24000,
       "models": [
         {
           "id": "qwen3-14b-q4",
@@ -17,6 +18,7 @@
           "port": 18080,
           "ctx": 16384,
           "ngl": 99,
+          "ram_mb": 12000,
           "args": []
         }
       ]

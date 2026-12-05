@@ -37,6 +37,9 @@ type LlamaCPP struct {
 	bin   string
 	idle  time.Duration
 	start time.Duration
+	// budget is the declared ceiling in MB over every model that is
+	// resident or loading; zero means no ceiling.
+	budget int
 
 	client *http.Client
 	spawn  SpawnFunc
@@ -48,12 +51,13 @@ type LlamaCPP struct {
 
 // NewLlamaCPP builds the backend over the models that already passed the
 // file check in main, one process each.
-func NewLlamaCPP(name, bin string, idle, start time.Duration, models []config.LlamaModel) *LlamaCPP {
+func NewLlamaCPP(name, bin string, idle, start time.Duration, budgetMB int, models []config.LlamaModel) *LlamaCPP {
 	b := &LlamaCPP{
 		name:    name,
 		bin:     bin,
 		idle:    idle,
 		start:   start,
+		budget:  budgetMB,
 		client:  &http.Client{},
 		spawn:   execSpawn,
 		entries: map[string]*entry{},
@@ -148,6 +152,7 @@ type entry struct {
 	proc     Process
 	starting chan struct{}
 	inflight int
+	lastUsed time.Time
 	timer    *time.Timer
 }
 
@@ -169,6 +174,7 @@ func (e *entry) acquire(ctx context.Context) error {
 		}
 		if e.proc != nil {
 			e.inflight++
+			e.lastUsed = time.Now()
 			e.cancelTimerLocked()
 			e.mu.Unlock()
 			return nil
@@ -176,12 +182,17 @@ func (e *entry) acquire(ctx context.Context) error {
 		e.starting = make(chan struct{})
 		e.mu.Unlock()
 
-		p, err := e.startProcess()
+		err := e.b.makeRoom(e)
+		var p Process
+		if err == nil {
+			p, err = e.startProcess()
+		}
 
 		e.mu.Lock()
 		if err == nil {
 			e.proc = p
 			e.inflight++
+			e.lastUsed = time.Now()
 		}
 		close(e.starting)
 		e.starting = nil
@@ -279,6 +290,78 @@ func (e *entry) args() []string {
 		args = append(args, "-ngl", strconv.Itoa(e.spec.NGL))
 	}
 	return append(args, e.spec.Args...)
+}
+
+// makeRoom stops idle models until want fits under the budget. The backend's
+// lock is held across the whole decision, so two requests cannot both see the
+// same free memory. A model that is loading or streaming is never a victim:
+// killing it would fail a request that is already being served.
+func (b *LlamaCPP) makeRoom(want *entry) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.budget <= 0 || want.spec.RAMMB <= 0 {
+		return nil
+	}
+	for {
+		used := 0
+		for _, e := range b.order {
+			if e == want {
+				continue
+			}
+			e.mu.Lock()
+			busy := e.proc != nil || e.starting != nil
+			e.mu.Unlock()
+			if busy {
+				used += e.spec.RAMMB
+			}
+		}
+		if used+want.spec.RAMMB <= b.budget {
+			return nil
+		}
+		victim := b.lruLocked(want)
+		if victim == nil {
+			return fmt.Errorf("%w: %q needs %d MB, %d MB of %d MB is held and none of it is idle", ErrNoBudget, want.id, want.spec.RAMMB, used, b.budget)
+		}
+		victim.stop()
+	}
+}
+
+// lruLocked is the least recently used model that can be stopped safely:
+// resident, with nothing in flight, and with a declared size so stopping it
+// actually frees room.
+func (b *LlamaCPP) lruLocked(want *entry) *entry {
+	var best *entry
+	var bestAt time.Time
+	for _, e := range b.order {
+		if e == want || e.spec.RAMMB <= 0 {
+			continue
+		}
+		e.mu.Lock()
+		idle := e.proc != nil && e.inflight == 0 && e.starting == nil
+		at := e.lastUsed
+		e.mu.Unlock()
+		if !idle {
+			continue
+		}
+		if best == nil || at.Before(bestAt) {
+			best, bestAt = e, at
+		}
+	}
+	return best
+}
+
+// Budget reports what the resident models hold and the declared cap, in MB.
+func (b *LlamaCPP) Budget() (usedMB, totalMB int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, e := range b.order {
+		e.mu.Lock()
+		if e.proc != nil || e.starting != nil {
+			usedMB += e.spec.RAMMB
+		}
+		e.mu.Unlock()
+	}
+	return usedMB, b.budget
 }
 
 // releaseBody releases the model when the response body is closed, however
