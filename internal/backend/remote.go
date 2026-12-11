@@ -1,5 +1,10 @@
 package backend
 
+import (
+	"context"
+	"net/http"
+)
+
 // Remote marks a backend that does not live on this machine: another modelmux
 // on the network, or an API behind a key. A request sent to it leaves this
 // computer, so a key limited to local models must not reach it.
@@ -18,6 +23,34 @@ func (r remote) Budget() (int, int) {
 		return b.Budget()
 	}
 	return 0, 0
+}
+
+// The optional interfaces forward through the marker, so marking a backend as
+// remote does not cost it what it can do. One it cannot do answers
+// ErrUnsupported / false, which is what the hub reports as 501 either way.
+
+func (r remote) PostPath(ctx context.Context, id, path string, body []byte) (*http.Response, error) {
+	b, ok := r.Backend.(PathPoster)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	return b.PostPath(ctx, id, path, body)
+}
+
+func (r remote) UpstreamBase(id string) (string, bool) {
+	b, ok := r.Backend.(Upstreamer)
+	if !ok {
+		return "", false
+	}
+	return b.UpstreamBase(id)
+}
+
+func (r remote) Unload(id string) error {
+	b, ok := r.Backend.(Unloader)
+	if !ok {
+		return ErrUnsupported
+	}
+	return b.Unload(id)
 }
 
 // IsRemote reports whether a request to b leaves this machine.

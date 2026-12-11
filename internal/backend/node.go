@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,6 +77,10 @@ func (n *Node) Has(ctx context.Context, id string) (bool, error) {
 	return false, nil
 }
 
+// OpenChat forwards the body exactly as it arrived. Unlike a local entry,
+// nothing here is filtered or renamed: a node's model ids are its own, and the
+// use_model_name and filters of this machine's hub.json describe servers this
+// hub reaches directly, not a name another hub resolves for itself.
 func (n *Node) OpenChat(ctx context.Context, id string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.base+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -83,6 +88,55 @@ func (n *Node) OpenChat(ctx context.Context, id string, body []byte) (*http.Resp
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	n.authorize(req)
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", n.name, err)
+	}
+	return resp, nil
+}
+
+// PostPath forwards a path this hub does not translate to the node, which
+// translates it itself. The body goes as it arrived: a node's ids are its own,
+// and this machine's filters describe servers it reaches directly.
+func (n *Node) PostPath(ctx context.Context, id, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	n.authorize(req)
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", n.name, err)
+	}
+	return resp, nil
+}
+
+// UpstreamBase answers for any id: the debugging proxy reaches the node's hub
+// itself, which decides from there which of its models answers.
+func (n *Node) UpstreamBase(string) (string, bool) {
+	return strings.TrimRight(n.base, "/"), true
+}
+
+// Embed carries an embeddings request to the node's own /v1/embeddings.
+func (n *Node) Embed(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return n.postModel(ctx, "/v1/embeddings", body)
+}
+
+// Rerank carries a Jina-shaped rerank request to the node's /v1/rerank. The
+// answer is the node's, unchanged: two hubs must not reshape one contract.
+func (n *Node) Rerank(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return n.postModel(ctx, "/v1/rerank", body)
+}
+
+func (n *Node) postModel(ctx context.Context, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
 	n.authorize(req)
 	resp, err := n.client.Do(req)
 	if err != nil {
@@ -139,11 +193,13 @@ func (n *Node) state(ctx context.Context) ([]ModelInfo, error) {
 	}
 	var out struct {
 		Models []struct {
-			ID            string `json:"id"`
-			ContextLength int    `json:"context_length"`
-			Quant         string `json:"quant"`
-			SizeBytes     int64  `json:"size_bytes"`
-			Loaded        bool   `json:"loaded"`
+			ID            string   `json:"id"`
+			Digest        string   `json:"digest"`
+			ContextLength int      `json:"context_length"`
+			Quant         string   `json:"quant"`
+			SizeBytes     int64    `json:"size_bytes"`
+			Loaded        bool     `json:"loaded"`
+			Capabilities  []string `json:"capabilities"`
 		} `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxNodeFacts)).Decode(&out); err != nil {
@@ -159,13 +215,21 @@ func (n *Node) state(ctx context.Context) ([]ModelInfo, error) {
 			skipped++
 			continue
 		}
+		caps := knownCapabilities(m.Capabilities)
+		if len(caps) == 0 {
+			// A node older than the capability field answered chat only,
+			// which is what its model list has always meant.
+			caps = []string{CapChat}
+		}
 		list = append(list, ModelInfo{
 			ID:            m.ID,
 			Backend:       n.name,
+			Digest:        clampString(m.Digest, 128),
 			ContextLength: clamp(m.ContextLength, 0, maxNodeContext),
 			Quant:         clampString(m.Quant, 24),
 			SizeBytes:     clamp64(m.SizeBytes, 0, maxNodeBytes),
 			Loaded:        m.Loaded,
+			Capabilities:  caps,
 		})
 	}
 	if skipped > 0 {
@@ -207,6 +271,24 @@ func (n *Node) models(ctx context.Context) ([]ModelInfo, error) {
 		list = append(list, ModelInfo{ID: m.ID, Backend: n.name})
 	}
 	return list, nil
+}
+
+// knownCapabilities keeps only the names this hub understands: a node's list
+// is another machine's word, and an unknown capability must not reach a client
+// as if this hub served it.
+func knownCapabilities(caps []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(caps))
+	for _, c := range caps {
+		switch c {
+		case CapChat, CapEmbedding, CapRerank, CapVision:
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		}
+	}
+	return out
 }
 
 func clamp(v, lo, hi int) int {

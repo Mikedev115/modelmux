@@ -61,6 +61,50 @@ func (p *prefixed) Budget() (int, int) {
 	return 0, 0
 }
 
+// The optional interfaces forward through the namespace: the inner backend is
+// handed the id it knows, and a passthrough body is renamed to that id the way
+// OpenChat renames a chat body. Without this a prefixed entry would answer 501
+// to every one of them.
+
+func (p *prefixed) PostPath(ctx context.Context, id, path string, body []byte) (*http.Response, error) {
+	inner, ok := p.Backend.(PathPoster)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	raw, ok := p.strip(id)
+	if !ok {
+		return nil, ErrUnknownModel
+	}
+	return inner.PostPath(ctx, raw, path, RenameModel(body, raw))
+}
+
+func (p *prefixed) UpstreamBase(id string) (string, bool) {
+	inner, ok := p.Backend.(Upstreamer)
+	if !ok {
+		return "", false
+	}
+	if id == "" {
+		return inner.UpstreamBase("")
+	}
+	raw, ok := p.strip(id)
+	if !ok {
+		return "", false
+	}
+	return inner.UpstreamBase(raw)
+}
+
+func (p *prefixed) Unload(id string) error {
+	inner, ok := p.Backend.(Unloader)
+	if !ok {
+		return ErrUnsupported
+	}
+	raw, ok := p.strip(id)
+	if !ok {
+		return ErrUnknownModel
+	}
+	return inner.Unload(raw)
+}
+
 func (p *prefixed) strip(id string) (string, bool) {
 	raw, ok := strings.CutPrefix(id, p.prefix)
 	return raw, ok && raw != ""

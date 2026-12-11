@@ -4,8 +4,11 @@
 package backend
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 )
 
@@ -25,8 +28,24 @@ type ModelInfo struct {
 	ContextLength int    `json:"context_length,omitempty"`
 	Quant         string `json:"quant,omitempty"`
 	SizeBytes     int64  `json:"size_bytes,omitempty"`
-	Loaded        bool   `json:"loaded"`
+	// Digest is what a client shows as the model's version id. Ollama and a
+	// node have one; a backend with no stored digest leaves it empty.
+	Digest string `json:"digest,omitempty"`
+	Loaded bool   `json:"loaded"`
+	// Capabilities says what a model answers, so a client or the page can
+	// pick a chat model without sending a request and reading the refusal.
+	// An empty list means the backend did not say.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// Capabilities a model may report. "vision" rides along with "chat": a
+// vision model answers chat requests that carry images.
+const (
+	CapChat      = "chat"
+	CapEmbedding = "embedding"
+	CapRerank    = "rerank"
+	CapVision    = "vision"
+)
 
 // ErrUnsupported means an adapter cannot carry part of a request — tool
 // calls, image parts — without changing what it means. The hub answers 400
@@ -43,6 +62,64 @@ const maxResponseBytes = 32 << 20
 // model.
 type Budgeter interface {
 	Budget() (usedMB, totalMB int)
+}
+
+// Embedder serves /v1/embeddings. A backend that does not implement it is
+// answered with 501 rather than a translated guess.
+type Embedder interface {
+	Embed(ctx context.Context, id string, body []byte) (*http.Response, error)
+}
+
+// Ranker serves /v1/rerank in the shape llama.cpp answers: a Jina request
+// (model, query, documents, top_n) and a Jina answer (results of index and
+// relevance_score). TEI's bare array is not accepted because two shapes on one
+// route make every client guess.
+type Ranker interface {
+	Rerank(ctx context.Context, id string, body []byte) (*http.Response, error)
+}
+
+// PathPoster forwards one path to a backend without translating the request or
+// the answer. It exists for the endpoints the hub passes through untouched —
+// /v1/responses today — because a shape the hub does not speak is better
+// relayed than guessed at. A backend that does not implement it is answered
+// 501 rather than with a translation nobody asked for.
+type PathPoster interface {
+	// PostPath POSTs body to path and hands the answer back unread. path is a
+	// route the hub chose, never one a client supplied.
+	PostPath(ctx context.Context, id, path string, body []byte) (*http.Response, error)
+}
+
+// Upstreamer is a backend that knows the address of the server behind it, for
+// the raw debugging proxy. id names the model whose server is wanted; a
+// backend with a single base URL ignores it. The second result is false when
+// there is no such address (a cloud provider) or the id is not one of its own.
+//
+// UpstreamBase reads configuration and process state only: it must never start
+// or wake a model, because the proxy exists to look at a server as it is.
+type Upstreamer interface {
+	UpstreamBase(id string) (string, bool)
+}
+
+// Unloader stops one model's process on purpose, freeing what it holds now
+// instead of at the idle timeout. ErrUnknownModel is the answer when this
+// backend has no loaded process for the id.
+type Unloader interface {
+	Unload(id string) error
+}
+
+// errorResponse is a backend's refusal in the hub's own error shape, so a
+// caller reads one object whichever layer said no.
+func errorResponse(status int, message string) *http.Response {
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"message": message,
+		"type":    "api_error",
+		"code":    nil,
+	}})
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(body)),
+	}
 }
 
 // Backend serves chat completions for the ids it reports.

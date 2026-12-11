@@ -22,8 +22,13 @@ var Kinds = []string{"ollama", "llamacpp", "node", "anthropic", "google"}
 // show up in every client's model picker.
 func Build(cfg *config.Config) ([]backend.Backend, error) {
 	var out []backend.Backend
+	// One lookup over every entry in the file, handed to the backends that
+	// cannot read the file themselves.
+	filters := modelFilters(cfg)
 	for _, o := range cfg.Ollama {
-		b := backend.Prefix(backend.NewOllama(o.Name, o.BaseURL), o.Prefix)
+		ob := backend.NewOllama(o.Name, o.BaseURL)
+		ob.SetFilters(filters)
+		b := backend.Prefix(ob, o.Prefix)
 		if o.Remote {
 			b = backend.Remote(b)
 		}
@@ -74,6 +79,28 @@ func Build(cfg *config.Config) ([]backend.Backend, error) {
 		return nil, fmt.Errorf("no backend is usable: check the model paths in the configuration")
 	}
 	return out, nil
+}
+
+// modelFilters answers what hub.json declares for one model id, in the shape
+// backend.Ollama takes. Every model entry is searched, whatever backend owns
+// it: Ollama's model list is the server's and can hold the same GGUF a
+// llama.cpp entry declares, and the id — not the backend that ends up serving
+// it — is what the operator wrote the filters against. Ids here are the ones
+// the file names, before any backend prefix.
+func modelFilters(cfg *config.Config) backend.FilterFor {
+	return func(id string) ([]string, map[string]json.RawMessage, string, bool) {
+		for i := range cfg.LlamaCPP {
+			for j := range cfg.LlamaCPP[i].Models {
+				model := &cfg.LlamaCPP[i].Models[j]
+				if model.ID != id {
+					continue
+				}
+				strip, set := model.FilterSpec()
+				return strip, set, model.UseModelName, true
+			}
+		}
+		return nil, nil, "", false
+	}
 }
 
 // BuildOne builds the single backend one entry describes, with the same

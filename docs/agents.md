@@ -79,8 +79,16 @@ the next section.
  "spec": {"name": "gpu", "binary": "C:\\tools\\llama.cpp\\llama-server.exe",
           "idle_timeout": "15m", "start_timeout": "2m", "budget_mb": 24000,
           "models": [{"id": "qwen3-14b-q4", "path": "D:\\models\\qwen3-14b-q4_k_m.gguf",
-                      "port": 18080, "ctx": 16384, "ngl": 99, "ram_mb": 12000}]}}
+                      "port": 18080, "ctx": 16384, "ngl": 99, "ram_mb": 12000,
+                      "aliases": ["qwen"],
+                      "env": {"CUDA_VISIBLE_DEVICES": "0"}}]}}
 ```
+
+`env` adds variables to that model's `llama-server` only, and `check_path` is
+the route the start waits for when the server reports ready somewhere other
+than `/health`. `aliases` are further ids that resolve here (`qwen` and
+`qwen3-14b-q4` both reach this model); `hidden`, `use_model_name`, `filters`,
+`capabilities`, the per-model timeouts and `protect` are in the table below.
 
 ```json
 {"kind": "node",
@@ -114,18 +122,34 @@ Defaults are what `Normalize` writes when the field is left out.
 | `ollama[].base_url` | string | `http://127.0.0.1:11434` | http(s) |
 | `ollama[].prefix` | string | `""` | must look like `"desk:"`; unique |
 | `ollama[].remote` | bool | `false` | true = another machine; a local-only key cannot reach it |
+| `ollama[].concurrency_limit` | int | `0` | requests in flight for this server's models; 0 = no cap |
 | `llamacpp[].name` | string | — | required; unique |
 | `llamacpp[].binary` | string | — | required; the `llama-server` path |
 | `llamacpp[].idle_timeout` | string | `15m` | Go duration; the process is stopped after this long with no request |
-| `llamacpp[].start_timeout` | string | `2m` | Go duration; killed when `/health` does not answer in time |
+| `llamacpp[].start_timeout` | string | `2m` | Go duration; killed when its check path (`/health` by default) does not answer in time |
 | `llamacpp[].budget_mb` | int | `0` | 0 = no cap; caps what this backend keeps resident |
+| `llamacpp[].concurrency_limit` | int | `0` | requests in flight for this backend's models; a model's own value overrides it; 0 = no cap |
 | `llamacpp[].models[].id` | string | — | model-id shape, unique across the file |
 | `llamacpp[].models[].path` | string | — | required; a missing file is dropped at build and reported by `doctor` |
 | `llamacpp[].models[].port` | int | — | 1–65535, unique across the file |
 | `llamacpp[].models[].ctx` | int | 0 | passed to `llama-server` as `-c` when set |
 | `llamacpp[].models[].ngl` | int | 0 | GPU layers |
 | `llamacpp[].models[].ram_mb` | int | 0 | declared, not detected; must not exceed `budget_mb` when a budget is set |
+| `llamacpp[].models[].concurrency_limit` | int | backend's value | overrides the backend's cap for this model; 0 = no cap |
 | `llamacpp[].models[].args` | []string | — | extra `llama-server` arguments, one per element |
+| `llamacpp[].models[].env` | object | — | extra environment for this model's `llama-server`, after the hub's own; keys match `^[A-Za-z_][A-Za-z0-9_]*$`, values hold no NUL or newline |
+| `llamacpp[].models[].kind` | string | `chat` | `chat`, `embedding` or `rerank`; sets the llama-server flag (`--embeddings` / `--reranking`) and what the state route reports |
+| `llamacpp[].models[].check_path` | string | `/health` | the route the start waits for; starts with `/`, no whitespace, no `..` |
+| `llamacpp[].models[].aliases` | []string | `[]` | further ids that resolve to this model; model-id shape, unique across every model id and alias in the file, never the model's own id |
+| `llamacpp[].models[].hidden` | bool | `false` | left out of `/v1/models`, its aliases too; still callable by the ids it has |
+| `llamacpp[].models[].use_model_name` | string | `""` | written into the body's `model` before the call goes upstream; model-id shape; routing, logs and metrics keep the requested id |
+| `llamacpp[].models[].filters.strip_params` | []string | `[]` | dotted JSON paths removed from the body; each matches `^[A-Za-z0-9_.-]+$`; `model` is refused |
+| `llamacpp[].models[].filters.set_params` | object | `{}` | dotted path → JSON value written into the body; a key ending in `?` is set only when the path is absent; keys match the same rule, `model` refused |
+| `llamacpp[].models[].capabilities` | []string | the kind's mapping | `chat`, `embedding`, `rerank`, `vision`; no duplicates; replaces what `kind` reports |
+| `llamacpp[].models[].idle_timeout` | string | backend's `idle_timeout` | Go duration; overrides it for this model; `0s` = never unloaded for being idle |
+| `llamacpp[].models[].start_timeout` | string | backend's `start_timeout` | Go duration, greater than zero; overrides it for this model |
+| `llamacpp[].models[].protect` | bool | `false` | never the model an over-budget start evicts; needs `ram_mb`, since a model without one is never an eviction candidate anyway |
+| `llamacpp[].models[].metadata` | object | `{}` | at most 32 keys matching `^[a-z0-9_.-]{1,32}$`, values at most 256 characters with no control character; shown as `meta` in `/v1/models` (its aliases too) and in `/hub/v1/state`, and never logged |
 | `nodes[].name` | string | — | required; unique |
 | `nodes[].base_url` | string | — | required, http(s) |
 | `nodes[].key_env` | string | `""` | env holding the other hub's token; empty means it accepts without one |
@@ -143,12 +167,111 @@ Defaults are what `Normalize` writes when the field is left out.
 | `routes[].on` | []string | `[]` | `start_failed`, `http_error`; empty = never |
 | `keys[].name` | string | — | required; unique |
 | `keys[].token_env` | string | — | required; env holding the token |
-| `keys[].scope` | []string | `[]` | `local`, `remote`, `admin`, or backend names; empty = local only |
+| `keys[].scope` | []string | `[]` | `local`, `remote`, `admin`, backend names, or `model:<glob>` patterns; empty = local only; a word that is none of those is refused |
 | `keys[].rpm` | int | `0` | chat requests a minute; 0 = no cap |
 | `keys[].daily_requests` | int | `0` | requests a day to backends off this machine; 0 = no cap |
+| `selectors.<name>` | object | — | a virtual model id a client may ask for; model-id shape, and never a model id or alias already in the file |
+| `selectors.<name>.strategy` | string | — | `pin` = always `targets[0]`; `warm` = the first target already loaded, then the first whose backend says it is ready, then `targets[0]` |
+| `selectors.<name>.targets` | []string | — | required, non-empty; model ids or aliases this file configures, in preference order |
 
 Model ids match `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$` and may not contain
 `..`. Prefixes match `^[A-Za-z0-9][A-Za-z0-9._-]*:$`.
+
+A `keys[].scope` entry of the form `model:<glob>` narrows that key to the
+model ids the pattern matches, matched against the fully-qualified routed id
+(`desk:qwen3-4b`, prefix and all): `*` is every character but `/`, `**` every
+character, everything else stands for itself, and the pattern is anchored at
+both ends. A key with no such entry reaches whatever its backend scope allows;
+the grant narrows a key and never widens it, and `/v1/models` and
+`/hub/v1/state` hide what the asking key would be refused.
+
+A `concurrency_limit` of `0` means unlimited: nothing is refused, and a
+llama-server that is already busy queues the request inside itself until the
+client's own timeout ends it. That is what the hub did before the field
+existed. A positive value answers the request that would exceed it with `429`,
+an error whose `code` is `concurrency_limit`, and `Retry-After: 1`; the
+backend is never called for it.
+
+A model's body filters apply in this order on the way upstream:
+`strip_params`, then `set_params`, then `use_model_name`. A `set_params` key
+ending in `?` is written only when the client left that path out, so a value
+the client chose survives. A `protect`ed model is never the one a start over
+`budget_mb` evicts: with a full budget the request waits in the queue until a
+model it may evict is idle and freed.
+
+An inbound id is resolved before anything is routed: an alias from a model's
+`aliases` list becomes the model id it names, so a route, a concurrency limit
+and the backend all see the canonical id, while the log line, the metric and
+the answer keep the id the the client sent. `use_model_name` and `filters` ride
+on the id, not on the backend that answers it: a name or a filter declared on a
+llama.cpp entry applies when an Ollama server serves that same id, and the
+rewrite runs on the body the adapter is about to send — the payload `/api/embed`
+builds included. A node is the one exception: its ids are its own, so its
+bodies are forwarded exactly as they arrived. `/v1/models` leaves a `hidden`
+model and its aliases out and lists every alias of a visible model as an entry
+of its own, model order then alias order.
+
+## Operator and client routes beyond /v1
+
+Seven routes exist beside the OpenAI shapes. Each has one trap; that trap is
+what the route is for, not a bug to work around.
+
+| route | access | answers |
+|:--|:--|:--|
+| `POST /v1/responses` | any key | the OpenAI Responses API, forwarded to the backend that serves `model` |
+| `GET /upstream/{backend}/{path...}` | admin | one backend's own server, raw: llama.cpp's `/slots`, Ollama's `/api/ps` |
+| `POST /hub/v1/models/{id}/unload` | admin | `{"unloaded":"<canonical id>"}` |
+| `POST /hub/v1/pause` | admin | `{"paused":true,"unloaded":N}` |
+| `POST /hub/v1/resume` | admin | `{"paused":false}` |
+| `GET /hub/v1/events` | admin | the `/hub/v1/state` body as server-sent events |
+| `POST /hub/v1/inflight/{id}/cancel` | admin | `{"cancelled":"<id>"}` |
+
+- `POST /v1/responses` is a passthrough only. The id is resolved and its
+  concurrency slot taken as for chat, but the body and the answer are not
+  translated, so a backend that cannot forward this shape (Anthropic, Google)
+  answers `501` instead of a guess. A route's first candidate answers; there is
+  no fallback.
+- `GET /upstream/{backend}/{path...}` never loads a model. A llama.cpp model is
+  reported at its configured port whether or not it is running, so
+  `/upstream/gpu/<model id>/slots` on a stopped model is `502` saying it is not
+  loaded — that is the observation, not a failure to fix. For llama.cpp the
+  model id is the first path segment because each model has its own port;
+  Ollama and a node take the whole path. A path that climbs out (`..`) is `400`.
+- `POST /hub/v1/models/{id}/unload` stops the model's process now, with the
+  graceful stop, and cancels its idle timer. An operator unload is a decision:
+  requests in flight on that model are stopped anyway and their callers see the
+  proxy error. A second unload is `404`, an Ollama or node id is `501` (the hub
+  does not own those processes), and an alias is accepted and answered with the
+  canonical id.
+- `POST /hub/v1/pause` is the maintenance switch. It sets the paused flag, then
+  stops every model on this machine that owns a process (`llamacpp`, through
+  the same unload) and answers how many it stopped; `POST /hub/v1/resume`
+  clears the flag. A paused hub still serves cloud and node candidates, so a
+  declared backup keeps answering; only a request whose whole chain is local is
+  answered `503` with `"code":"paused"` and a message naming
+  `POST /hub/v1/resume`. `/hub/v1/state` reports `"paused": true|false` either
+  way.
+- `GET /hub/v1/events` is the state route as SSE: one `event: state` frame with
+  the same JSON on connect, then a frame only when that JSON changes (compared
+  by SHA-256), and a `: ping` comment every 15 s so a proxy does not close an
+  idle connection. There is no replay: a reconnecting client gets the current
+  state, which is all a snapshot is.
+- `POST /hub/v1/inflight/{id}/cancel` stops one request and answers
+  `{"cancelled":"<id>"}`. The id is `<model>-<n>`, listed in
+  `GET /hub/v1/running` under that model's `ids` and in the request log line; a
+  `/` in the model id becomes `_` so the id stays one path segment. Ids die
+  with the process: one from before a restart is `404` with
+  `inflight_not_found`, and so is a second cancel of the same id. Only
+  `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` and `/v1/responses` are
+  tracked; admin routes and `/upstream` are the operator's own calls.
+
+Three read routes report on a hub that is running, all with any valid key:
+`GET /hub/v1/running` (each model's `loaded`, `inflight`, `limit` and the live
+`ids` a request can be cancelled by),
+`GET /hub/v1/logs?limit=N` (the last N hub log lines as text, default 200, at
+most 1000) and `GET /hub/v1/metrics` (Prometheus text:
+`modelmux_requests_total`, `modelmux_concurrency_inflight`,
+`modelmux_concurrency_rejected_total`).
 
 ## Errors, verbatim, and what to do
 
@@ -173,6 +296,11 @@ column.
 | `model "m": port 70000 out of range` | 1–65535 |
 | `port 18080 is used by both "a" and "b"` | one port per model, across the file |
 | `llamacpp "gpu": model "m" declares ram_mb 20000, more than budget_mb 16000` | lower `ram_mb` or raise the budget |
+| `model "m": env key "BAD KEY" must match ^[A-Za-z_][A-Za-z0-9_]*$` | a shell-style variable name |
+| `model "m": check_path "/../x" must not hold ..` | an absolute path inside the server, with no traversal |
+| `model "m": alias "q" is another model's id` | an alias may not be a model id, and two models cannot share one |
+| `model "m": capability "tools" must be chat, embedding, rerank or vision` | declare those four only |
+| `model "m": protect is set but ram_mb is 0: …` | declare `ram_mb`, or drop `protect` |
 | `node "desk": base_url "y" is not an http(s) URL` | scheme and host are required |
 | `route: model "x" is not a model id` | see the shape above |
 | `route "x" is configured twice` | one route per model |
@@ -182,6 +310,8 @@ column.
 | `anthropic "claude" has no models` | list the model ids the account serves |
 | `key "laptop": token_env is empty` | name the env var holding the token |
 | `key "laptop": scope has an empty entry` | no blank items in the list |
+| `key "laptop": scope "model:qwen?": the pattern holds '?', …` | a `model:` pattern is model-id characters and `*` only |
+| `key "laptop": scope "loca" is not local, remote, admin, a backend name, or a model:<glob> pattern` | spell the scope word, or add that backend |
 | `no backends configured` | add at least one |
 
 These only appear when something starts:

@@ -62,7 +62,7 @@ func (a *Anthropic) Name() string { return a.name }
 func (a *Anthropic) Models(context.Context) ([]ModelInfo, error) {
 	out := make([]ModelInfo, 0, len(a.models))
 	for _, id := range a.models {
-		out = append(out, ModelInfo{ID: id, Backend: a.name})
+		out = append(out, ModelInfo{ID: id, Backend: a.name, Capabilities: []string{CapChat}})
 	}
 	return out, nil
 }

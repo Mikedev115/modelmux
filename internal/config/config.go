@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Defaults a configuration may leave out.
@@ -20,6 +23,32 @@ const (
 	DefaultIdleTimeout  = 15 * time.Minute
 	DefaultStartTimeout = 2 * time.Minute
 )
+
+// Model kinds a llama.cpp model may declare. Chat is the default; the other
+// two need llama-server flags the adapter adds from this field.
+const (
+	KindChat      = "chat"
+	KindEmbedding = "embedding"
+	KindRerank    = "rerank"
+)
+
+// What a model may declare it can do. Vision is not a kind: the projector is
+// an operator's llama-server flag, so a model that has one says so here.
+const (
+	CapChat      = "chat"
+	CapEmbedding = "embedding"
+	CapRerank    = "rerank"
+	CapVision    = "vision"
+)
+
+// ValidCapability reports whether name is a capability a model may declare.
+func ValidCapability(name string) bool {
+	switch name {
+	case CapChat, CapEmbedding, CapRerank, CapVision:
+		return true
+	}
+	return false
+}
 
 // modelIDRe is what a model id may be. The same rule is applied to an id a
 // request carries, so an id can never arrive as a different thing than the
@@ -31,10 +60,47 @@ func ValidModelID(id string) bool {
 	return modelIDRe.MatchString(id) && !strings.Contains(id, "..")
 }
 
+// envKeyRe is what an environment variable name may be, as the C library and
+// Windows both read one. A name that fails this is silently ignored by the
+// child, so it is refused here instead of becoming a setting that does nothing.
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // prefixRe is a namespace a backend's model ids carry: "desk:qwen3-4b".
 // It keeps two machines that serve the same GGUF apart, and tells a reader
 // where a model lives without asking the hub.
 var prefixRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*:$`)
+
+// paramPathRe is what a filter path may be: a dotted key, "stop.0" for the
+// first element of an array. No bracket, quote or space, so a path can only
+// name keys and indexes and never a syntax of its own.
+var paramPathRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// metadataKeyRe is what a model's metadata key may be: a label written in
+// hub.json and shown to clients, lowercase so two spellings cannot become two
+// keys for the same fact.
+var metadataKeyRe = regexp.MustCompile(`^[a-z0-9_.-]{1,32}$`)
+
+// modelScopePrefix marks a key's scope entry as a model grant rather than a
+// backend name: "model:qwen*" reaches every model id that matches, on every
+// backend the same key may already use.
+const modelScopePrefix = "model:"
+
+// What one model's metadata may hold. It is copied into every /v1/models and
+// state answer, so it is bounded where it is read rather than at each reader.
+const (
+	maxMetadataKeys = 32
+	maxMetadataLen  = 256
+)
+
+// Selector strategies: how a virtual model id picks the model that answers it.
+const (
+	// SelectorPin always names targets[0]: the order the operator wrote is
+	// the order it wants.
+	SelectorPin = "pin"
+	// SelectorWarm names the first target already loaded, so a request that
+	// can be answered now is not made to pay for a load.
+	SelectorWarm = "warm"
+)
 
 // Config is the whole hub.json.
 type Config struct {
@@ -45,6 +111,10 @@ type Config struct {
 	Nodes    []NodeSpec     `json:"nodes,omitempty"`
 	Routes   []Route        `json:"routes,omitempty"`
 	Keys     []KeySpec      `json:"keys,omitempty"`
+	// Selectors are virtual model ids a client may ask for: a name that picks
+	// one of several configured models by a strategy, instead of naming the
+	// model the operator chose for it today.
+	Selectors map[string]Selector `json:"selectors,omitempty"`
 
 	// TLSCert and TLSKey turn the listener into HTTPS. A key over plain TCP
 	// on a network is a key anyone on that network can read, so a bind
@@ -55,6 +125,11 @@ type Config struct {
 	AllowPlaintext bool            `json:"allow_plaintext,omitempty"`
 	Anthropic      []AnthropicSpec `json:"anthropic,omitempty"`
 	Google         []GoogleSpec    `json:"google,omitempty"`
+
+	// aliasOf is every alias in the file pointing at the model id it resolves
+	// to, built by Normalize. A model's own id is not in it: an id already
+	// names what it resolves to.
+	aliasOf map[string]string
 }
 
 // AnthropicSpec is a Claude API account. Every request to it leaves this
@@ -85,16 +160,129 @@ type GoogleSpec struct {
 // from the environment so hub.json stays safe to copy and to paste into a
 // chat; Scope names what it may reach — "local" (anything not marked
 // remote), "remote", or a backend name — and an empty Scope is local only.
+// A "model:<glob>" entry narrows that reach to the model ids it matches; a
+// key with none reaches every model its backend scope allows.
 type KeySpec struct {
 	Name     string   `json:"name"`
 	TokenEnv string   `json:"token_env"`
 	Scope    []string `json:"scope"`
+	// models holds the compiled model: entries of Scope, filled by Normalize:
+	// compiling on every request would put a regexp parse in the path of every
+	// model a client asks for.
+	models []ModelGlob
 	// RPM caps this key at that many chat requests a minute; zero is no
 	// cap.
 	RPM int `json:"rpm"`
 	// DailyRequests caps what this key may send to backends off this
 	// machine in one day; zero is no cap.
 	DailyRequests int `json:"daily_requests"`
+}
+
+// Models is this key's compiled model: grants. It is what the server holds
+// beside the scope, so a request path never compiles a pattern itself.
+func (k *KeySpec) Models() []ModelGlob { return k.models }
+
+// Selector is one virtual model id: a name a client may ask for and the
+// configured models that can answer it, in the order the operator wrote.
+type Selector struct {
+	// Strategy is how a target is chosen: "pin" always targets[0], "warm"
+	// picks the first target already loaded.
+	Strategy string `json:"strategy"`
+	// Targets are model ids or aliases of models this file configures, in
+	// preference order.
+	Targets []string `json:"targets"`
+}
+
+// ModelGlob is one compiled "model:<glob>" entry of a key's scope.
+type ModelGlob struct {
+	src string
+	re  *regexp.Regexp
+}
+
+// Match reports whether the fully-qualified model id is this grant's.
+func (g ModelGlob) Match(id string) bool { return g.re != nil && g.re.MatchString(id) }
+
+// String is the entry as hub.json wrote it, "model:qwen*".
+func (g ModelGlob) String() string { return modelScopePrefix + g.src }
+
+// ModelGlobs compiles the model: entries of a scope and ignores the rest, so a
+// caller that holds a scope and nothing else can ask what models it grants.
+func ModelGlobs(scope []string) ([]ModelGlob, error) {
+	var out []ModelGlob
+	for _, s := range scope {
+		pattern, ok := strings.CutPrefix(s, modelScopePrefix)
+		if !ok {
+			continue
+		}
+		re, err := compileModelGlob(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("scope %q: %w", s, err)
+		}
+		out = append(out, ModelGlob{src: pattern, re: re})
+	}
+	return out, nil
+}
+
+// compileModelGlob turns a pattern into an expression anchored at both ends:
+// "*" is every character but "/", "**" is every character, and everything
+// else stands for itself. Anything that is neither a model-id character nor
+// "*" is refused rather than matched literally, because a pattern that can
+// never match an id is a grant the operator believes they wrote and did not.
+func compileModelGlob(pattern string) (*regexp.Regexp, error) {
+	if pattern == "" {
+		return nil, fmt.Errorf("the pattern is empty")
+	}
+	if len(pattern) > 128 {
+		return nil, fmt.Errorf("the pattern is %d characters; the most is 128", len(pattern))
+	}
+	if strings.Contains(pattern, "..") {
+		return nil, fmt.Errorf("the pattern must not hold ..")
+	}
+	var re strings.Builder
+	re.WriteString("^")
+	for i := 0; i < len(pattern); {
+		if pattern[i] == '*' {
+			n := 0
+			for i < len(pattern) && pattern[i] == '*' {
+				n++
+				i++
+			}
+			if n == 1 {
+				re.WriteString(`[^/]*`)
+			} else {
+				re.WriteString(`.*`)
+			}
+			continue
+		}
+		j := i
+		for j < len(pattern) && pattern[j] != '*' {
+			j++
+		}
+		literal := pattern[i:j]
+		for _, r := range literal {
+			if !modelGlobChar(r) {
+				return nil, fmt.Errorf("the pattern holds %q, which is neither a model-id character nor *", r)
+			}
+		}
+		re.WriteString(regexp.QuoteMeta(literal))
+		i = j
+	}
+	re.WriteString("$")
+	compiled, err := regexp.Compile(re.String())
+	if err != nil {
+		return nil, err
+	}
+	return compiled, nil
+}
+
+// modelGlobChar is what may stand for itself in a pattern: the characters a
+// model id may hold.
+func modelGlobChar(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("._:@/-", r)
 }
 
 // Route names a model a client asks for and the candidates that serve it, in
@@ -116,6 +304,9 @@ type OllamaSpec struct {
 	// Remote marks a server another machine runs: a key limited to local
 	// models must not reach it.
 	Remote bool `json:"remote"`
+	// ConcurrencyLimit caps requests in flight for this server's models.
+	// Zero is unlimited, which is what the hub did before the field existed.
+	ConcurrencyLimit int `json:"concurrency_limit,omitempty"`
 }
 
 // NodeSpec is another modelmux on the network. The hub treats it as one more
@@ -138,9 +329,12 @@ type LlamaCPPSpec struct {
 	// BudgetMB caps what this backend may keep resident. Zero is no cap:
 	// every configured model may be loaded at once, which is what the hub
 	// did before budgets existed.
-	BudgetMB int          `json:"budget_mb"`
-	Prefix   string       `json:"prefix"`
-	Models   []LlamaModel `json:"models"`
+	BudgetMB int `json:"budget_mb"`
+	// ConcurrencyLimit caps requests in flight for this backend's models; a
+	// model's own concurrency_limit overrides it. Zero is unlimited.
+	ConcurrencyLimit int          `json:"concurrency_limit,omitempty"`
+	Prefix           string       `json:"prefix"`
+	Models           []LlamaModel `json:"models"`
 
 	idle  time.Duration
 	start time.Duration
@@ -159,6 +353,132 @@ type LlamaModel struct {
 	// reports as free.
 	RAMMB int      `json:"ram_mb"`
 	Args  []string `json:"args,omitempty"`
+	// Kind is what the model serves: chat (the default), embedding, or
+	// rerank. It decides the llama-server flags and what /hub/v1/state
+	// reports, so a client can pick a model that answers its request.
+	Kind string `json:"kind,omitempty"`
+	// Env is this model's own environment, added after the hub's: the
+	// settings llama-server reads from the environment (a GPU, a cache
+	// directory) are per model, and the hub's own environment is shared.
+	Env map[string]string `json:"env,omitempty"`
+	// CheckPath is the path the start-up wait polls instead of /health, for a
+	// server that reports ready on a route of its own.
+	CheckPath string `json:"check_path,omitempty"`
+	// ConcurrencyLimit overrides the backend's cap for this model. Nil keeps
+	// the backend's value, which may itself be 0 (unlimited), so the pointer
+	// is what tells an explicit "no cap here" from an unset field.
+	ConcurrencyLimit *int `json:"concurrency_limit,omitempty"`
+	// Aliases are further ids that resolve to this model: a request for one is
+	// served here, and a route or a key's scope may name one.
+	Aliases []string `json:"aliases,omitempty"`
+	// Hidden keeps the model out of /v1/models, its aliases included. It stays
+	// callable by the ids it has.
+	Hidden bool `json:"hidden,omitempty"`
+	// UseModelName is written into the body's "model" before the call goes
+	// upstream, for a server that knows the model by another name. Routing,
+	// logs and metrics keep the id the client asked for.
+	UseModelName string `json:"use_model_name,omitempty"`
+	// Filters rewrites the request body on its way to the server.
+	Filters *Filters `json:"filters,omitempty"`
+	// Capabilities is what this model can do, overriding what kind says: a
+	// GGUF with a projector serves vision, which kind alone cannot express.
+	Capabilities []string `json:"capabilities,omitempty"`
+	// IdleTimeout and StartTimeout override the backend's values for this
+	// model: a 30B model loads far slower than a 3B one, and one small model
+	// may be worth keeping resident where the rest are not.
+	IdleTimeout  string `json:"idle_timeout,omitempty"`
+	StartTimeout string `json:"start_timeout,omitempty"`
+	// Protect keeps this model from being the one an over-budget start
+	// evicts. Its own idle timeout still unloads it.
+	Protect bool `json:"protect,omitempty"`
+	// Metadata is the operator's own labels for this model — a quantisation, a
+	// task, a note — shown as "meta" in /v1/models and in the state route.
+	// It is deliberately never written to the log: a log line is copied into
+	// tickets and into other people's terminals, and this is the one free-text
+	// field in the file.
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// Filters is a rewrite of the request body before it reaches llama-server.
+// Both lists use dotted paths: "temperature" is a top-level key, "stop.0" the
+// first element of the stop array.
+type Filters struct {
+	// StripParams are paths removed from the body.
+	StripParams []string `json:"strip_params,omitempty"`
+	// SetParams are paths written into the body. A key ending in "?" is set
+	// only when its path is absent, so a client that chose a value keeps it.
+	SetParams map[string]json.RawMessage `json:"set_params,omitempty"`
+}
+
+// IdleFor is how long this model may sit with no request before its process
+// is stopped: its own idle_timeout when it declares one, the backend's
+// otherwise. 0 means it is never unloaded for being idle.
+func (m *LlamaModel) IdleFor(backendDefault time.Duration) time.Duration {
+	if m.IdleTimeout == "" {
+		return backendDefault
+	}
+	d, err := parseDuration(m.IdleTimeout, 0)
+	if err != nil {
+		// Normalize refuses a duration it cannot parse; a spec built in code
+		// that never passed it keeps the backend's value rather than none.
+		return backendDefault
+	}
+	return d
+}
+
+// StartFor is how long this model may take to answer its check path before
+// the process is killed: its own start_timeout when set, the backend's
+// otherwise.
+func (m *LlamaModel) StartFor(backendDefault time.Duration) time.Duration {
+	if m.StartTimeout == "" {
+		return backendDefault
+	}
+	d, err := parseDuration(m.StartTimeout, 0)
+	if err != nil || d <= 0 {
+		return backendDefault
+	}
+	return d
+}
+
+// FilterSpec is the body rewrite this model declares, copied so a caller
+// applying it cannot change the configuration under the next request. Both
+// are nil when the model declares none.
+func (m *LlamaModel) FilterSpec() (strip []string, set map[string]json.RawMessage) {
+	if m.Filters == nil {
+		return nil, nil
+	}
+	if len(m.Filters.StripParams) > 0 {
+		strip = append([]string(nil), m.Filters.StripParams...)
+	}
+	if len(m.Filters.SetParams) > 0 {
+		set = make(map[string]json.RawMessage, len(m.Filters.SetParams))
+		for k, v := range m.Filters.SetParams {
+			set[k] = v
+		}
+	}
+	return strip, set
+}
+
+// AliasOf resolves an alias to the model id it names. A model's own id
+// answers false: it already is the id a lookup hands on, so there is nothing
+// to redirect.
+func (c *Config) AliasOf(id string) (string, bool) {
+	target, ok := c.aliasOf[id]
+	return target, ok
+}
+
+// SelectorNames is every selector's name, sorted, so two listings of an
+// unchanged hub read the same and a test does not depend on map order.
+func (c *Config) SelectorNames() []string {
+	if len(c.Selectors) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.Selectors))
+	for name := range c.Selectors {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Idle is the parsed idle_timeout: how long a loaded model may sit with no
@@ -168,6 +488,32 @@ func (s *LlamaCPPSpec) Idle() time.Duration { return s.idle }
 // Start is the parsed start_timeout: how long a model may take to answer
 // /health before the process is killed and the request fails.
 func (s *LlamaCPPSpec) Start() time.Duration { return s.start }
+
+// LimitFor is how many requests may be in flight for one model on one
+// backend: the model's own concurrency_limit wins, then its backend's, and 0
+// means unlimited. It answers for a backend the configuration does not name
+// with 0 as well, so an id that resolves somewhere unexpected is not capped by
+// a number meant for another server.
+func (c *Config) LimitFor(backend, model string) int {
+	for i := range c.LlamaCPP {
+		l := &c.LlamaCPP[i]
+		if l.Name != backend {
+			continue
+		}
+		for j := range l.Models {
+			if l.Models[j].ID == model && l.Models[j].ConcurrencyLimit != nil {
+				return *l.Models[j].ConcurrencyLimit
+			}
+		}
+		return l.ConcurrencyLimit
+	}
+	for i := range c.Ollama {
+		if c.Ollama[i].Name == backend {
+			return c.Ollama[i].ConcurrencyLimit
+		}
+	}
+	return 0
+}
 
 // Load reads path, applies defaults and refuses a configuration that cannot
 // serve requests unambiguously.
@@ -245,6 +591,9 @@ func (c *Config) Normalize() error {
 		if err := takePrefix("ollama", o.Name, o.Prefix); err != nil {
 			return err
 		}
+		if o.ConcurrencyLimit < 0 {
+			return fmt.Errorf("ollama %q: concurrency_limit must not be negative", o.Name)
+		}
 		if o.BaseURL == "" {
 			o.BaseURL = "http://127.0.0.1:11434"
 		}
@@ -257,6 +606,13 @@ func (c *Config) Normalize() error {
 
 	ids := map[string]string{}
 	ports := map[int]string{}
+	// An alias may not be any model id in the file, and a model id in a later
+	// entry is not known yet while this one is read, so the two are checked
+	// against each other after every id has been collected.
+	aliasOf := map[string]string{}
+	aliasOwner := map[string]string{}
+	type aliasRef struct{ model, alias string }
+	var aliases []aliasRef
 	for i := range c.LlamaCPP {
 		l := &c.LlamaCPP[i]
 		if err := takeName(l.Name, "llamacpp"); err != nil {
@@ -278,6 +634,9 @@ func (c *Config) Normalize() error {
 		if l.BudgetMB < 0 {
 			return fmt.Errorf("llamacpp %q: budget_mb must not be negative", l.Name)
 		}
+		if l.ConcurrencyLimit < 0 {
+			return fmt.Errorf("llamacpp %q: concurrency_limit must not be negative", l.Name)
+		}
 		if len(l.Models) == 0 {
 			return fmt.Errorf("llamacpp %q has no models", l.Name)
 		}
@@ -285,6 +644,13 @@ func (c *Config) Normalize() error {
 			m := &l.Models[j]
 			if !ValidModelID(m.ID) {
 				return fmt.Errorf("llamacpp %q: model id %q is not a model id", l.Name, m.ID)
+			}
+			switch m.Kind {
+			case "":
+				m.Kind = KindChat
+			case KindChat, KindEmbedding, KindRerank:
+			default:
+				return fmt.Errorf("model %q: kind %q must be chat, embedding or rerank", m.ID, m.Kind)
 			}
 			if prev, ok := ids[m.ID]; ok {
 				return fmt.Errorf("model id %q is configured twice (%s and %s)", m.ID, prev, l.Name)
@@ -303,9 +669,181 @@ func (c *Config) Normalize() error {
 			if m.RAMMB < 0 {
 				return fmt.Errorf("model %q: ram_mb must not be negative", m.ID)
 			}
+			if m.ConcurrencyLimit != nil && *m.ConcurrencyLimit < 0 {
+				return fmt.Errorf("model %q in llamacpp %q: concurrency_limit must not be negative", m.ID, l.Name)
+			}
 			if l.BudgetMB > 0 && m.RAMMB > l.BudgetMB {
 				return fmt.Errorf("llamacpp %q: model %q declares ram_mb %d, more than budget_mb %d", l.Name, m.ID, m.RAMMB, l.BudgetMB)
 			}
+			// Sorted, so the same file reports the same first bad key.
+			keys := make([]string, 0, len(m.Env))
+			for k := range m.Env {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if !envKeyRe.MatchString(k) {
+					return fmt.Errorf("model %q: env key %q must match %s", m.ID, k, envKeyRe)
+				}
+				if v := m.Env[k]; strings.ContainsRune(v, 0) || strings.ContainsAny(v, "\r\n") {
+					return fmt.Errorf("model %q: env value for %q must not hold a NUL or a newline", m.ID, k)
+				}
+			}
+			if m.CheckPath != "" {
+				if !strings.HasPrefix(m.CheckPath, "/") {
+					return fmt.Errorf("model %q: check_path %q must start with /", m.ID, m.CheckPath)
+				}
+				if strings.ContainsAny(m.CheckPath, " \t\r\n") {
+					return fmt.Errorf("model %q: check_path %q must not hold whitespace", m.ID, m.CheckPath)
+				}
+				if strings.Contains(m.CheckPath, "..") {
+					return fmt.Errorf("model %q: check_path %q must not hold ..", m.ID, m.CheckPath)
+				}
+			}
+			for _, a := range m.Aliases {
+				if !ValidModelID(a) {
+					return fmt.Errorf("model %q: alias %q is not a model id", m.ID, a)
+				}
+				if a == m.ID {
+					return fmt.Errorf("model %q: alias %q is the model's own id", m.ID, a)
+				}
+				if prev, ok := aliasOwner[a]; ok {
+					return fmt.Errorf("model %q: alias %q is already an alias of %q", m.ID, a, prev)
+				}
+				aliasOwner[a] = m.ID
+				aliasOf[a] = m.ID
+				aliases = append(aliases, aliasRef{model: m.ID, alias: a})
+			}
+			if m.UseModelName != "" && !ValidModelID(m.UseModelName) {
+				return fmt.Errorf("model %q: use_model_name %q is not a model id", m.ID, m.UseModelName)
+			}
+			if m.Filters != nil {
+				for _, path := range m.Filters.StripParams {
+					if path == "" {
+						return fmt.Errorf("model %q: strip_params holds an empty path", m.ID)
+					}
+					if strings.EqualFold(path, "model") {
+						return fmt.Errorf("model %q: strip_params %q must not be model: use_model_name changes the body's model", m.ID, path)
+					}
+					if !paramPathRe.MatchString(path) {
+						return fmt.Errorf("model %q: strip_params path %q must match %s", m.ID, path, paramPathRe)
+					}
+				}
+				// Sorted, so the same file reports the same first bad key.
+				setKeys := make([]string, 0, len(m.Filters.SetParams))
+				for k := range m.Filters.SetParams {
+					setKeys = append(setKeys, k)
+				}
+				sort.Strings(setKeys)
+				for _, k := range setKeys {
+					// A trailing "?" means "set only when absent". It is a marker
+					// on the key, not part of the path the rewrite walks.
+					path := strings.TrimSuffix(k, "?")
+					if path == "" {
+						return fmt.Errorf("model %q: set_params key %q is empty", m.ID, k)
+					}
+					if strings.EqualFold(path, "model") {
+						return fmt.Errorf("model %q: set_params key %q must not be model: use_model_name changes the body's model", m.ID, k)
+					}
+					if !paramPathRe.MatchString(path) {
+						return fmt.Errorf("model %q: set_params key %q must match %s", m.ID, k, paramPathRe)
+					}
+				}
+			}
+			seenCap := map[string]bool{}
+			for _, capability := range m.Capabilities {
+				if !ValidCapability(capability) {
+					return fmt.Errorf("model %q: capability %q must be chat, embedding, rerank or vision", m.ID, capability)
+				}
+				if seenCap[capability] {
+					return fmt.Errorf("model %q: capability %q is listed twice", m.ID, capability)
+				}
+				seenCap[capability] = true
+			}
+			if m.IdleTimeout != "" {
+				if _, err := parseDuration(m.IdleTimeout, 0); err != nil {
+					return fmt.Errorf("model %q: idle_timeout: %w", m.ID, err)
+				}
+			}
+			if m.StartTimeout != "" {
+				d, err := parseDuration(m.StartTimeout, 0)
+				if err != nil {
+					return fmt.Errorf("model %q: start_timeout: %w", m.ID, err)
+				}
+				if d <= 0 {
+					return fmt.Errorf("model %q: start_timeout must be greater than zero", m.ID)
+				}
+			}
+			if m.Protect && m.RAMMB <= 0 {
+				return fmt.Errorf("model %q: protect is set but ram_mb is 0: a model with no declared size is never counted against the budget or evicted, so protect would do nothing", m.ID)
+			}
+			if len(m.Metadata) > maxMetadataKeys {
+				return fmt.Errorf("model %q: metadata holds %d keys; the most is %d", m.ID, len(m.Metadata), maxMetadataKeys)
+			}
+			// Sorted, so the same file reports the same first bad key.
+			metaKeys := make([]string, 0, len(m.Metadata))
+			for k := range m.Metadata {
+				metaKeys = append(metaKeys, k)
+			}
+			sort.Strings(metaKeys)
+			for _, k := range metaKeys {
+				if !metadataKeyRe.MatchString(k) {
+					return fmt.Errorf("model %q: metadata key %q must match %s", m.ID, k, metadataKeyRe)
+				}
+				v := m.Metadata[k]
+				if n := utf8.RuneCountInString(v); n > maxMetadataLen {
+					return fmt.Errorf("model %q: metadata value for %q is %d characters; the most is %d", m.ID, k, n, maxMetadataLen)
+				}
+				if strings.ContainsFunc(v, unicode.IsControl) {
+					return fmt.Errorf("model %q: metadata value for %q must not hold a control character", m.ID, k)
+				}
+			}
+		}
+	}
+	for _, a := range aliases {
+		if _, ok := ids[a.alias]; ok {
+			return fmt.Errorf("model %q: alias %q is another model's id", a.model, a.alias)
+		}
+	}
+	// Selectors wait until every id and alias is known: a target is checked
+	// against the whole file, and a name is checked against both.
+	selectorNames := make([]string, 0, len(c.Selectors))
+	for name := range c.Selectors {
+		selectorNames = append(selectorNames, name)
+	}
+	sort.Strings(selectorNames)
+	for _, name := range selectorNames {
+		sel := c.Selectors[name]
+		if !ValidModelID(name) {
+			return fmt.Errorf("selector %q is not a model id", name)
+		}
+		if owner, ok := ids[name]; ok {
+			return fmt.Errorf("selector %q is also a model id (llamacpp %q), so asking for it would be ambiguous", name, owner)
+		}
+		if model, ok := aliasOf[name]; ok {
+			return fmt.Errorf("selector %q is also an alias of model %q, so asking for it would be ambiguous", name, model)
+		}
+		switch sel.Strategy {
+		case SelectorPin, SelectorWarm:
+		case "":
+			return fmt.Errorf("selector %q: strategy is empty; it must be %s or %s", name, SelectorPin, SelectorWarm)
+		default:
+			return fmt.Errorf("selector %q: strategy %q must be %s or %s", name, sel.Strategy, SelectorPin, SelectorWarm)
+		}
+		if len(sel.Targets) == 0 {
+			return fmt.Errorf("selector %q: targets is empty", name)
+		}
+		for _, target := range sel.Targets {
+			if !ValidModelID(target) {
+				return fmt.Errorf("selector %q: target %q is not a model id", name, target)
+			}
+			if _, ok := ids[target]; ok {
+				continue
+			}
+			if _, ok := aliasOf[target]; ok {
+				continue
+			}
+			return fmt.Errorf("selector %q: target %q is not a model id or alias this file configures", name, target)
 		}
 	}
 	for i := range c.Nodes {
@@ -390,7 +928,28 @@ func (c *Config) Normalize() error {
 			if strings.TrimSpace(s) == "" {
 				return fmt.Errorf("key %q: scope has an empty entry", k.Name)
 			}
+			if strings.HasPrefix(s, modelScopePrefix) {
+				continue
+			}
+			switch s {
+			case "local", "remote", "admin":
+				continue
+			}
+			// A word that names no backend grants nothing, and a key that
+			// silently reaches less than its file says is the kind of quiet
+			// mistake this file refuses everywhere else.
+			if _, ok := kinds[s]; !ok {
+				return fmt.Errorf("key %q: scope %q is not local, remote, admin, a backend name, or a %s<glob> pattern", k.Name, s, modelScopePrefix)
+			}
 		}
+		globs, err := ModelGlobs(k.Scope)
+		if err != nil {
+			// Reset first: Normalize runs again on every config write, and a
+			// second pass must not append a second copy of every grant.
+			k.models = nil
+			return fmt.Errorf("key %q: %w", k.Name, err)
+		}
+		k.models = globs
 		if k.RPM < 0 {
 			return fmt.Errorf("key %q: rpm must not be negative", k.Name)
 		}
@@ -402,6 +961,9 @@ func (c *Config) Normalize() error {
 	if c.BackendCount() == 0 {
 		return fmt.Errorf("no backends configured")
 	}
+	// Assigned only once the whole file passed, so a refused config cannot be
+	// left holding half a resolution map.
+	c.aliasOf = aliasOf
 	return nil
 }
 

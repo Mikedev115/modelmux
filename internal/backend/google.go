@@ -54,7 +54,7 @@ func (g *Google) Name() string { return g.name }
 func (g *Google) Models(context.Context) ([]ModelInfo, error) {
 	out := make([]ModelInfo, 0, len(g.models))
 	for _, id := range g.models {
-		out = append(out, ModelInfo{ID: id, Backend: g.name})
+		out = append(out, ModelInfo{ID: id, Backend: g.name, Capabilities: []string{CapChat}})
 	}
 	return out, nil
 }
