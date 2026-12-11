@@ -107,6 +107,21 @@ modelmux validate [-config hub.json] [-json]
 
 Exit 3 on an invalid file, exit 1 with `no_config_file` when it is not there.
 
+### `modelmux schema`
+
+The shape `hub.json` accepts, as a JSON Schema (draft-07), generated from the
+same structs the decoder reads. It needs no configuration file and no
+environment, so it answers the same on a machine that has never run a hub.
+
+```
+modelmux schema [-json]
+```
+
+`-json` is accepted and implied: the output is JSON either way, and it is the
+only thing written to stdout. Every object carries `additionalProperties:
+false`, which is what `Load` enforces, and each named shape is under `$defs`.
+Exit 0.
+
 ### `modelmux doctor`
 
 The machine check: does this configuration build the backends it declares, on
@@ -173,7 +188,8 @@ modelmux keys add -name N -env ENV [-scope a,b] [-rpm N] [-daily N] [-config hub
 modelmux keys rm -name N [-config hub.json] [-json]
 ```
 
-`-scope` is a comma list of `local`, `remote`, `admin`, or backend names; empty
+`-scope` is a comma list of `local`, `remote`, `admin`, backend names, or
+`model:<glob>` patterns (`*` inside one `/` segment, `**` across them); empty
 is local only. `-rpm` caps chat requests a minute and `-daily` caps requests a
 day to backends off this machine; 0 is no cap. Adding the same name replaces
 that key, which is how a rotation is written down.

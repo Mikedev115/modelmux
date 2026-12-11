@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Mikedev115/modelmux/internal/backend"
 	"github.com/Mikedev115/modelmux/internal/config"
 	"github.com/Mikedev115/modelmux/internal/hub"
 	"github.com/Mikedev115/modelmux/internal/server"
@@ -58,6 +59,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 // serve runs the hub until a signal stops it or the listener fails.
 func serve(configPath, addr string) error {
+	// Before anything can log: from here on the ring behind /hub/v1/logs holds
+	// the tail, and the handler the process already had keeps writing where it
+	// did.
+	server.CaptureLogs()
+	// Once, before any llama-server exists: every process this hub starts
+	// belongs to the job from then on. A runner already inside a job that
+	// forbids nesting refuses it, and that is a warning, not a reason to
+	// refuse to serve.
+	if err := backend.SetupTreeCleanup(); err != nil {
+		slog.Warn("process tree cleanup is unavailable; a hub that crashes may leave llama-server processes running", "err", err)
+	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -88,6 +100,8 @@ func serve(configPath, addr string) error {
 		return err
 	}
 
+	// Models is the model: grants Normalize compiled from each key's scope;
+	// compiling them per request would parse a pattern on every call.
 	keys := make([]server.Key, 0, len(cfg.Keys))
 	for _, k := range cfg.Keys {
 		tok := os.Getenv(k.TokenEnv)
@@ -98,6 +112,7 @@ func serve(configPath, addr string) error {
 			Name:          k.Name,
 			Token:         tok,
 			Scope:         k.Scope,
+			ModelGlobs:    k.Models(),
 			RPM:           k.RPM,
 			DailyRequests: k.DailyRequests,
 			Admin:         slices.Contains(k.Scope, "admin"),

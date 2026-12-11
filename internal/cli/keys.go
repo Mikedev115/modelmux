@@ -69,7 +69,7 @@ func runKeysAdd(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "print one JSON object")
 	name := fs.String("name", "", "key name")
 	env := fs.String("env", "", "environment variable holding the token")
-	scope := fs.String("scope", "", "comma list: local, remote, admin, or backend names")
+	scope := fs.String("scope", "", "comma list: local, remote, admin, backend names, or model:<glob>")
 	rpm := fs.Int("rpm", 0, "chat requests a minute; 0 is no cap")
 	daily := fs.Int("daily", 0, "requests a day to backends off this machine; 0 is no cap")
 	if code, done := parseFlags(fs, args); done {

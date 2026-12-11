@@ -46,6 +46,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return runInit(rest, stdout, stderr)
 		case "validate":
 			return runValidate(rest, stdout, stderr)
+		case "schema":
+			return runSchema(rest, stdout, stderr)
 		case "backends":
 			return runBackends(rest, stdin, stdout, stderr)
 		case "keys":
@@ -80,6 +82,7 @@ usage:
   modelmux [serve] [flags]     start the hub (the default when no command is given)
   modelmux init [flags]        write a starter configuration
   modelmux validate [flags]    check a configuration file
+  modelmux schema              the JSON Schema of hub.json
   modelmux backends list       list the configured backends
   modelmux backends add        add or replace one backend entry
   modelmux backends rm         remove one backend entry
@@ -99,6 +102,7 @@ serve flags:
 
 init flags: -config path, -bind host:port, -force, -json
 validate flags: -config path, -json
+schema always prints JSON; its -json flag is accepted and implied
 backends flags: -config path, -json; add/rm take -offline to write the file
   instead of letting a running hub apply the change, and -url/-token to reach
   a hub that is not the one the file describes
