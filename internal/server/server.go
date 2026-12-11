@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mikedev115/modelmux/internal/backend"
@@ -37,6 +38,9 @@ type Server struct {
 	guard    *failureGuard
 	version  string
 	started  time.Time
+	// paused is the operator's maintenance switch. It is read by every
+	// model-dispatched request, so it is atomic rather than taken under mu.
+	paused atomic.Bool
 
 	// mu guards backends: a write from the page swaps the list while requests
 	// are still reading it. The slice is replaced, never mutated, so a reader
@@ -51,6 +55,20 @@ type Server struct {
 	// polls /v1/models, and the same warning every few seconds is noise.
 	conflictMu sync.Mutex
 	reported   map[string]bool
+
+	// gate is the per-model admission every chat and embedding goes through.
+	gate     *gate
+	metrics  *metrics
+	inflight *inflightRegistry
+
+	// clock reads the time the state snapshot reports. The events stream
+	// decides whether to send by comparing snapshots, so a test holds this
+	// still: a live time.Since would move the uptime across a second boundary
+	// and make an unchanged hub look like a changed one.
+	clock func() time.Time
+	// logs is this server's ring for /hub/v1/logs. Nil reads the process ring
+	// CaptureLogs installed; a test points it at its own.
+	logs *logRing
 }
 
 // Key is one credential a client may present. Scope limits which backends it
@@ -60,6 +78,10 @@ type Key struct {
 	Name  string
 	Token string
 	Scope []string
+	// ModelGlobs are the compiled "model:<glob>" grants of Scope, from
+	// config.ModelGlobs. Empty means this key reaches every model its backend
+	// scope allows, which is what a key did before the grants existed.
+	ModelGlobs []config.ModelGlob
 	// RPM caps this key at that many chat requests a minute; zero is no
 	// cap.
 	RPM int
@@ -94,6 +116,10 @@ func New(backends []backend.Backend, token, version string) *Server {
 		started:  time.Now(),
 		reported: map[string]bool{},
 		guard:    newFailureGuard(authFailLimit, authFailWindow),
+		gate:     newGate(),
+		metrics:  newMetrics(),
+		inflight: newInflight(),
+		clock:    time.Now,
 	}
 	if token != "" {
 		// The token from token_env is this machine's own, so it may edit the
@@ -117,7 +143,7 @@ func entryFrom(ctx context.Context) (keyEntry, bool) {
 	return e, ok
 }
 
-// allows reports whether this key may reach b.
+// allows reports whether this key may reach b, by backend scope alone.
 func (k Key) allows(b backend.Backend) bool {
 	if len(k.Scope) == 0 {
 		return !backend.IsRemote(b)
@@ -141,6 +167,36 @@ func (k Key) allows(b backend.Backend) bool {
 		}
 	}
 	return false
+}
+
+// allowsModel reports whether this key may reach modelID on backend. A key
+// with no model: grant answers true: the grant narrows what the backend scope
+// allows and never widens it, so a key that never asked for one keeps exactly
+// the reach it had.
+//
+// The patterns are matched against the fully-qualified routed id — the id
+// /v1/models shows and the request names, its backend prefix and all — because
+// that is the id a client can read and the one the route hands the backend.
+// The backend name takes no part in the match; it is in the signature because
+// the decision is always read beside the backend scope, as one call.
+func (k Key) allowsModel(_backend, modelID string) bool {
+	if len(k.ModelGlobs) == 0 {
+		return true
+	}
+	for _, g := range k.ModelGlobs {
+		if g.Match(modelID) {
+			return true
+		}
+	}
+	return false
+}
+
+// mayReach is the one gate a candidate passes: the backend scope and the model
+// grant together. It is a single call rather than two checks at each route so a
+// route added later cannot apply half the rule and let a model-granted key
+// reach every model on a backend it may use.
+func (k Key) mayReach(b backend.Backend, id string) bool {
+	return k.allows(b) && k.allowsModel(b.Name(), id)
 }
 
 // backendList is the backends as they are right now, taken under the lock. A
@@ -183,19 +239,25 @@ func (s *Server) routeOn(model, trigger string) bool {
 	return false
 }
 
-// Handler is the whole route table.
+// Handler serves the route table, wrapping each route in the guard its access
+// class names. The wrapping happens here and nowhere else, so the table in
+// routes.go is the one place a route is declared.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /v1/models", s.auth(s.models))
-	mux.HandleFunc("GET /hub/v1/state", s.auth(s.state))
-	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.chat))
-	mux.HandleFunc("GET /hub/v1/config", s.auth(s.adminOnly(s.configGet)))
-	mux.HandleFunc("POST /hub/v1/backends", s.auth(s.adminOnly(s.backendSave)))
-	mux.HandleFunc("DELETE /hub/v1/backends/{kind}/{name}", s.auth(s.adminOnly(s.backendDelete)))
-	mux.HandleFunc("POST /hub/v1/backends/test", s.auth(s.adminOnly(s.backendTest)))
-	mux.Handle("GET /ui/", http.StripPrefix("/ui/", uiAssetsHandler()))
-	mux.HandleFunc("GET /", s.uiPage)
+	for _, rt := range s.routeTable() {
+		switch rt.access {
+		case accessPublic:
+			mux.HandleFunc(rt.pattern, rt.handler)
+		case accessAuth:
+			mux.HandleFunc(rt.pattern, s.auth(rt.handler))
+		case accessAdmin:
+			mux.HandleFunc(rt.pattern, s.auth(s.adminOnly(rt.handler)))
+		default:
+			// Fail where it is seen. Skipping the route would leave it
+			// answering 404, and nobody would look for the missing case.
+			panic("server: route " + rt.pattern + " has no known access class")
+		}
+	}
 	return mux
 }
 
@@ -281,7 +343,7 @@ func keyFrom(ctx context.Context) (Key, bool) {
 }
 
 // visible drops the models this key may not reach: a client is not shown a
-// model it would be refused.
+// model it would be refused, by backend scope or by a model: grant.
 func (s *Server) visible(r *http.Request, list []backend.ModelInfo) []backend.ModelInfo {
 	k, ok := keyFrom(r.Context())
 	if !ok {
@@ -290,7 +352,7 @@ func (s *Server) visible(r *http.Request, list []backend.ModelInfo) []backend.Mo
 	out := list[:0]
 	for _, m := range list {
 		for _, b := range s.backendList() {
-			if b.Name() == m.Backend && k.allows(b) {
+			if b.Name() == m.Backend && k.mayReach(b, m.ID) {
 				out = append(out, m)
 				break
 			}
@@ -304,6 +366,9 @@ type modelEntry struct {
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
 	OwnedBy string `json:"owned_by"`
+	// Meta is what hub.json declares for this model; left out when it declares
+	// nothing, so a hub that never used the field answers as it always did.
+	Meta map[string]string `json:"meta,omitempty"`
 }
 
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
@@ -316,16 +381,106 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list = s.visible(r, list)
+	declared, prefixes := s.declaredModels()
 	out := struct {
 		Object string       `json:"object"`
 		Data   []modelEntry `json:"data"`
 	}{Object: "list", Data: make([]modelEntry, 0, len(list))}
 	for _, m := range list {
-		out.Data = append(out.Data, modelEntry{ID: m.ID, Object: "model", OwnedBy: m.Backend})
+		d := declared[strings.TrimPrefix(m.ID, prefixes[m.Backend])]
+		if d.hidden {
+			// Hidden keeps a model out of the list a client picks from, its
+			// aliases with it; every id it has stays callable.
+			continue
+		}
+		out.Data = append(out.Data, modelEntry{ID: m.ID, Object: "model", OwnedBy: m.Backend, Meta: d.meta})
+		// An alias is listed as an entry of its own, on the backend that serves
+		// the model: a client that picks the alias asks for an id resolution
+		// knows, and never has to learn the canonical one. Model order, then
+		// alias order, then selectors, so two listings of an unchanged hub read
+		// the same.
+		for _, alias := range d.aliases {
+			out.Data = append(out.Data, modelEntry{ID: alias, Object: "model", OwnedBy: m.Backend, Meta: d.meta})
+		}
 	}
+	out.Data = append(out.Data, s.selectorEntries(r)...)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// declaredModel is what hub.json says about one listed id: whether it may be
+// advertised, and the further ids that resolve to it.
+type declaredModel struct {
+	hidden  bool
+	aliases []string
+	meta    map[string]string
+}
+
+// declaredModels maps a model id to what the configuration declares for it,
+// and remembers each backend's prefix so a listed id can be cut back to the id
+// the file wrote. The id alone is the key, not the backend that serves it: two
+// backends listing the same id is a conflict this hub already reports, and the
+// operator wrote hidden and aliases against the model, not against one copy.
+// A hub started without a configuration file declares nothing, so every model
+// is listed under its own id.
+func (s *Server) declaredModels() (map[string]declaredModel, map[string]string) {
+	s.cfgMu.Lock()
+	cfg := s.cfg
+	s.cfgMu.Unlock()
+	declared := map[string]declaredModel{}
+	prefixes := map[string]string{}
+	if cfg == nil {
+		return declared, prefixes
+	}
+	for i := range cfg.LlamaCPP {
+		l := &cfg.LlamaCPP[i]
+		prefixes[l.Name] = l.Prefix
+		for j := range l.Models {
+			m := &l.Models[j]
+			declared[m.ID] = declaredModel{hidden: m.Hidden, aliases: m.Aliases, meta: m.Metadata}
+		}
+	}
+	return declared, prefixes
+}
+
+// selectorEntries is every selector this caller could be answered through, as
+// a model entry of its own: a client may ask for one, so it is listed, and a
+// client that would be refused one is not shown it.
+func (s *Server) selectorEntries(r *http.Request) []modelEntry {
+	s.cfgMu.Lock()
+	cfg := s.cfg
+	s.cfgMu.Unlock()
+	if cfg == nil {
+		return nil
+	}
+	var out []modelEntry
+	for _, name := range cfg.SelectorNames() {
+		if !s.selectorReachable(r, cfg.Selectors[name]) {
+			continue
+		}
+		out = append(out, modelEntry{ID: name, Object: "model", OwnedBy: "selector"})
+	}
+	return out
+}
+
+// selectorReachable reports whether this caller may reach at least one of the
+// selector's targets under the same rule a listed model follows. A target this
+// hub cannot place yet is skipped rather than guessed at: a selector is shown
+// for the targets that do resolve.
+func (s *Server) selectorReachable(r *http.Request, sel config.Selector) bool {
+	k, hasKey := keyFrom(r.Context())
+	for _, target := range sel.Targets {
+		id := s.alias(target)
+		b, err := s.resolve(r.Context(), id)
+		if err != nil {
+			continue
+		}
+		if !hasKey || k.mayReach(b, id) {
+			return true
+		}
+	}
+	return false
 }
 
 type machineInfo struct {
@@ -349,22 +504,44 @@ type modelState struct {
 	ID string `json:"id"`
 	// Remote says the facts cannot be checked from here: the backend that
 	// reported them lives on another machine.
-	Remote        bool   `json:"remote,omitempty"`
-	Backend       string `json:"backend"`
-	ContextLength int    `json:"context_length,omitempty"`
-	Quant         string `json:"quant,omitempty"`
-	SizeBytes     int64  `json:"size_bytes,omitempty"`
-	Loaded        bool   `json:"loaded"`
+	Remote        bool     `json:"remote,omitempty"`
+	Backend       string   `json:"backend"`
+	ContextLength int      `json:"context_length,omitempty"`
+	Quant         string   `json:"quant,omitempty"`
+	SizeBytes     int64    `json:"size_bytes,omitempty"`
+	Loaded        bool     `json:"loaded"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	// Meta is what hub.json declares for this model, so the owner's page can
+	// group and label models without a second lookup.
+	Meta map[string]string `json:"meta,omitempty"`
 }
 
 // state is the one route Aetox reads to fill in facts it would otherwise ask
 // the user for. It carries no token, no path and no secret: model ids, counts
 // and sizes only.
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
-	list, conflicts, errs := s.allModels(r.Context())
-	for _, err := range errs {
+	out, err := s.stateSnapshot(r)
+	if err != nil {
 		slog.Warn("state: backend failed", "err", err)
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// stateSnapshot is the state body itself, so the state route and the events
+// stream answer from one function: a field added here reaches both without a
+// second copy that can drift.
+//
+// The error names the backends that did not answer and is not fatal: their
+// models are missing from the list, and the rest of the snapshot is still the
+// truth about this machine.
+func (s *Server) stateSnapshot(r *http.Request) (any, error) {
+	list, conflicts, errs := s.allModels(r.Context())
+	// The same rule /v1/models applies: this caller is not shown a model its
+	// own key would be refused.
+	list = s.visible(r, list)
+	declared, prefixes := s.declaredModels()
 	hostname, _ := os.Hostname()
 	bl := s.backendList()
 	backends := make([]backendState, 0, len(bl))
@@ -384,19 +561,23 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		// Admin says this caller may edit the hub; the page offers the
 		// forms only to them.
 		Admin bool `json:"admin,omitempty"`
+		// Paused says the models on this machine are not being served right
+		// now; a cloud or node candidate still answers.
+		Paused bool `json:"paused"`
 	}{
 		Machine: machineInfo{
 			Hostname:      hostname,
 			OS:            runtime.GOOS,
 			Arch:          runtime.GOARCH,
 			Version:       s.version,
-			UptimeSeconds: int64(time.Since(s.started).Seconds()),
+			UptimeSeconds: int64(s.clock().Sub(s.started).Seconds()),
 		},
 		Models:    make([]modelState, 0, len(list)),
 		Backends:  backends,
 		Routes:    s.routes,
 		Conflicts: conflicts,
 		Admin:     s.isAdmin(r),
+		Paused:    s.paused.Load(),
 	}
 
 	remoteBackend := map[string]bool{}
@@ -412,12 +593,14 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 			Quant:         m.Quant,
 			SizeBytes:     m.SizeBytes,
 			Loaded:        m.Loaded,
+			Capabilities:  m.Capabilities,
+		}
+		if d, ok := declared[strings.TrimPrefix(m.ID, prefixes[m.Backend])]; ok {
+			ms.Meta = d.meta
 		}
 		out.Models = append(out.Models, ms)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_ = json.NewEncoder(w).Encode(out)
+	return out, errors.Join(errs...)
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
@@ -451,102 +634,150 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cands, err := s.chainFor(r.Context(), req.Model)
+	// Routing follows the model a selector or an alias names; the log line,
+	// the metric and every message keep the id the client sent.
+	model := s.target(r.Context(), req.Model)
+	if model != req.Model {
+		// The body still names the alias, and a backend asked for the canonical
+		// id would also have to be handed it under that name.
+		body = backend.RenameModel(body, model)
+	}
+
+	cands, err := s.chatCandidates(r, model)
 	if err != nil {
-		if errors.Is(err, backend.ErrUnknownModel) {
+		switch {
+		case errors.Is(err, backend.ErrUnknownModel):
 			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+req.Model)
-			return
-		}
-		slog.Warn("resolve failed", "model", req.Model, "err", err)
-		writeError(w, http.StatusBadGateway, "api_error", "backend_unreachable", "a backend could not be reached; see the modelmux log")
-		return
-	}
-
-	if k, ok := keyFrom(r.Context()); ok {
-		allowed := make([]candidate, 0, len(cands))
-		for _, c := range cands {
-			if k.allows(c.b) {
-				allowed = append(allowed, c)
-			}
-		}
-		cands = allowed
-		if len(cands) == 0 {
+		case errors.Is(err, errKeyScope):
 			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach the backend that serves "+req.Model)
-			return
-		}
-	}
-
-	// A request that may reach a backend off this machine counts against the
-	// key's daily ceiling: the first candidate when it is remote, or a later
-	// one when the route is allowed to fall back to it.
-	reachesRemote := false
-	for i, c := range cands {
-		if !backend.IsRemote(c.b) {
-			continue
-		}
-		if i == 0 || s.routeOn(req.Model, "start_failed") || s.routeOn(req.Model, "http_error") {
-			reachesRemote = true
-			break
-		}
-	}
-	if reachesRemote {
-		if e, ok := entryFrom(r.Context()); ok && e.day != nil && !e.day.take() {
+		case errors.Is(err, errModelScope):
+			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach model "+req.Model)
+		case errors.Is(err, errDailyLimit):
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "daily_limit", "this key has used its daily requests to remote backends")
-			return
+		case errors.Is(err, errPaused):
+			s.writePaused(w, r, req.Model, started)
+		default:
+			slog.Warn("resolve failed", "model", req.Model, "err", err)
+			writeError(w, http.StatusBadGateway, "api_error", "backend_unreachable", "a backend could not be reached; see the modelmux log")
 		}
-	}
-
-	resp, chosen, skipped, err := s.openChat(r, req.Model, cands, body)
-	if err != nil {
-		if errors.Is(err, backend.ErrNoBudget) {
-			writeError(w, http.StatusServiceUnavailable, "api_error", "insufficient_memory", "the model does not fit in this backend's memory budget; see the modelmux log")
-			return
-		}
-		if errors.Is(err, backend.ErrUnsupported) {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported", err.Error())
-			return
-		}
-		slog.Warn("chat failed", "model", req.Model, "skipped", skipped, "err", err)
-		writeError(w, http.StatusBadGateway, "api_error", "backend_error", "the backend did not answer; see the modelmux log")
 		return
 	}
-	defer resp.Body.Close()
+
+	// A streaming client whose first candidate has to load the model would
+	// otherwise see a silent socket for the load and the queue wait in front of
+	// it. Only a backend that can say it is not ready gets the signal; a loaded
+	// model and a plain request take the path below untouched.
+	first := cands[0]
+
+	// Registered once the candidates are decided and before the backend call,
+	// so the whole wait — a cold load included — is what an operator can see and
+	// cancel. done runs at the end of the handler rather than at the answer, so a
+	// stream that is still being read is still in flight.
+	inflightID, ctx2, done := s.inflight.track(r.Context(), first.id)
+	defer done()
+	r = r.WithContext(ctx2)
+
+	var sig *loadingSignal
+	if req.Stream {
+		if rd, ok := first.b.(backend.Readiness); ok && !rd.Ready(first.id) {
+			sig = startLoading(w, sanitizeHeader(first.id), sanitizeHeader(first.b.Name()))
+		}
+	}
+
+	resp, chosen, skipped, err := s.openChat(r, model, cands, body)
+
+	// Every byte the client reads from here on goes through the signal's
+	// mutex, and this join is what keeps the comments out of the answer: one
+	// arriving after the upstream stream began would sit inside it.
+	if sig != nil {
+		sig.stop()
+	}
 
 	// One line per request, for whoever has to answer "who called what":
-	// the key by name, never its value, and no prompt text.
+	// the key by name, never its value, and no prompt text. The status is the
+	// one the client was told, which after an early 200 is the frame's rather
+	// than the one still on the wire.
 	keyName := "open"
 	if e, ok := entryFrom(r.Context()); ok {
 		keyName = e.k.Name
 	}
-	status := resp.StatusCode
-	defer func() {
+	servedBy := ""
+	if chosen.b != nil {
+		servedBy = chosen.b.Name()
+	}
+	audit := func(status int) {
+		s.metrics.request(req.Model, status)
 		slog.Info("request",
 			"key", keyName,
 			"model", req.Model,
+			"inflight", inflightID,
 			"served_as", chosen.id,
-			"backend", chosen.b.Name(),
+			"backend", servedBy,
 			"status", status,
 			"ms", time.Since(started).Milliseconds(),
 			"req_bytes", len(body))
-	}()
+	}
+
+	if err != nil {
+		f := failChat(err)
+		if sig != nil {
+			// The 200 is out, so the failure is an event in the stream; the
+			// line reports the status that event carries.
+			sig.fail(f.typ, f.code, f.message)
+			audit(f.status)
+			return
+		}
+		if f.status == http.StatusTooManyRequests {
+			s.metrics.request(req.Model, f.status)
+			w.Header().Set("Retry-After", "1")
+		}
+		if f.status == http.StatusBadGateway {
+			slog.Warn("chat failed", "model", req.Model, "skipped", skipped, "err", err)
+		}
+		writeError(w, f.status, f.typ, f.code, f.message)
+		return
+	}
+	defer resp.Body.Close()
+	defer audit(resp.StatusCode)
 
 	if len(skipped) > 0 {
-		slog.Info("route fell back", "model", req.Model, "chosen", chosen.id, "backend", chosen.b.Name(), "skipped", skipped)
+		slog.Info("route fell back", "model", req.Model, "chosen", chosen.id, "backend", servedBy, "skipped", skipped)
 	}
-	// Which backend answered: a caller can tell a route's first choice from
-	// its fallback without reading this machine's log.
-	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(chosen.b.Name()))
+	// Headers only go out before the status line; after an early 200 they are
+	// already sent, naming the backend the wait was for.
+	if sig == nil {
+		// Which backend answered: a caller can tell a route's first choice from
+		// its fallback without reading this machine's log.
+		w.Header().Set("X-Modelmux-Backend", sanitizeHeader(servedBy))
 
-	if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	} else {
-		w.Header().Set("Content-Type", "application/json")
+		if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	if resp.StatusCode != http.StatusOK {
+		if sig != nil {
+			// The upstream status cannot become this response's status any
+			// more; it goes into the frame's message so the client still learns
+			// what failed. An adapter builds its own response and sets no status
+			// text, and "the backend answered" alone says nothing.
+			status := resp.Status
+			if status == "" {
+				status = strconv.Itoa(resp.StatusCode)
+			}
+			sig.fail("api_error", "backend_error", "the backend answered "+status)
+			return
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+		return
+	}
+
+	if sig != nil {
+		sig.begin(resp.Body)
 		return
 	}
 
@@ -555,6 +786,147 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		streamThrough(w, resp.Body)
 		return
 	}
+	s.forward(w, resp.Body)
+}
+
+func (s *Server) embeddings(w http.ResponseWriter, r *http.Request) { s.proxyModel(w, r, "embeddings") }
+func (s *Server) rerank(w http.ResponseWriter, r *http.Request)     { s.proxyModel(w, r, "rerank") }
+
+// proxyModel is the shape /v1/embeddings and /v1/rerank share: one model, one
+// backend, the body forwarded untouched, the upstream status passed back.
+// There is no route chain here: an embedding is not a question that a second
+// model can answer, so a backend that cannot serve this kind gets 501 rather
+// than a fallback that would return a different model's vector.
+func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string) {
+	started := time.Now()
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "body_too_large", "request body is too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "body_unreadable", "request body could not be read")
+		return
+	}
+
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "request body is not JSON")
+		return
+	}
+	if !config.ValidModelID(req.Model) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_model", "model is missing or not a model id")
+		return
+	}
+
+	model := s.target(r.Context(), req.Model)
+	if model != req.Model {
+		body = backend.RenameModel(body, model)
+	}
+	b, err := s.resolve(r.Context(), model)
+	if err != nil {
+		if errors.Is(err, backend.ErrUnknownModel) {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+req.Model)
+			return
+		}
+		slog.Warn(kind+" resolve failed", "model", req.Model, "err", err)
+		writeError(w, http.StatusBadGateway, "api_error", "backend_unreachable", "a backend could not be reached; see the modelmux log")
+		return
+	}
+	if k, ok := keyFrom(r.Context()); ok && !k.mayReach(b, model) {
+		// The same two halves the chat route splits, for the routes with no
+		// candidate chain: a backend the key may use is told so when the model
+		// is the thing it may not have.
+		message := "this key may not reach the backend that serves " + req.Model
+		if k.allows(b) {
+			message = "this key may not reach model " + req.Model
+		}
+		writeError(w, http.StatusForbidden, "permission_error", "key_scope", message)
+		return
+	}
+	// The rule the chat routes apply, for the one kind of request that has no
+	// route chain: a paused hub serves no model on this machine, and there is
+	// nowhere else an embedding could go.
+	if s.paused.Load() && !backend.IsRemote(b) {
+		s.writePaused(w, r, req.Model, started)
+		return
+	}
+	if backend.IsRemote(b) {
+		if e, ok := entryFrom(r.Context()); ok && e.day != nil && !e.day.take() {
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "daily_limit", "this key has used its daily requests to remote backends")
+			return
+		}
+	}
+
+	// An embedding queued behind a full llama-server is an embedding that
+	// times out, so the same cap covers this route.
+	release, _, admitted := s.admit(b.Name(), model)
+	if !admitted {
+		s.metrics.request(req.Model, http.StatusTooManyRequests)
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "concurrency_limit",
+			"model "+req.Model+" is at its concurrency_limit; retry shortly")
+		return
+	}
+	// Idempotent, so this is a safety net rather than a second release.
+	defer release()
+
+	inflightID, ctx2, done := s.inflight.track(r.Context(), model)
+	defer done()
+
+	var resp *http.Response
+	switch kind {
+	case "embeddings":
+		emb, ok := b.(backend.Embedder)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve embeddings")
+			return
+		}
+		resp, err = emb.Embed(ctx2, model, body)
+	default:
+		rank, ok := b.(backend.Ranker)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve rerank")
+			return
+		}
+		resp, err = rank.Rerank(ctx2, model, body)
+	}
+	if err != nil {
+		if errors.Is(err, backend.ErrNoBudget) {
+			writeError(w, http.StatusServiceUnavailable, "api_error", "insufficient_memory", "the model does not fit in this backend's memory budget; see the modelmux log")
+			return
+		}
+		slog.Warn(kind+" failed", "model", req.Model, "backend", b.Name(), "err", err)
+		writeError(w, http.StatusBadGateway, "api_error", "backend_error", "the backend did not answer; see the modelmux log")
+		return
+	}
+	defer resp.Body.Close()
+	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
+
+	keyName := "open"
+	if e, ok := entryFrom(r.Context()); ok {
+		keyName = e.k.Name
+	}
+	s.metrics.request(req.Model, resp.StatusCode)
+	slog.Info("request", "key", keyName, "model", req.Model, "kind", kind, "inflight", inflightID, "backend", b.Name(), "status", resp.StatusCode, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+
+	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(b.Name()))
+	if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if resp.StatusCode != http.StatusOK {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 	s.forward(w, resp.Body)
 }
 
@@ -594,6 +966,163 @@ func streamThrough(w http.ResponseWriter, body io.Reader) {
 			return
 		}
 	}
+}
+
+// Errors chatCandidates reports as decisions rather than transport failures.
+var (
+	errKeyScope   = errors.New("key may not reach the backend that serves this model")
+	errModelScope = errors.New("key may not reach this model")
+	errDailyLimit = errors.New("key has used its daily requests to remote backends")
+)
+
+// target is the id routing and resolution use for the id a client asked for: a
+// selector picks one of its targets, an alias names its model, and any other id
+// answers itself. The requested id stays the one a log line, a metric and the
+// answer report, because that is what the caller can look up in its own code.
+func (s *Server) target(ctx context.Context, id string) string {
+	sel, ok := s.selector(id)
+	if !ok {
+		return s.alias(id)
+	}
+	chosen := s.pickTarget(ctx, sel)
+	// One line per request, so an operator can say which model a virtual id
+	// answered with and why a second request went elsewhere.
+	slog.Info("selector", "selector", id, "chosen", chosen)
+	return s.alias(chosen)
+}
+
+// selector is the selector this id names, if the configuration declares one.
+func (s *Server) selector(id string) (config.Selector, bool) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.cfg == nil {
+		return config.Selector{}, false
+	}
+	sel, ok := s.cfg.Selectors[id]
+	return sel, ok
+}
+
+// pickTarget chooses the model a selector answers with.
+//
+// A warm selector takes a loaded target first because that request is answered
+// now; a target whose backend only says it is ready comes next, because the
+// process is up and just the model inside it still has to load; targets[0] last,
+// because that answer never depends on what a backend can report this second.
+func (s *Server) pickTarget(ctx context.Context, sel config.Selector) string {
+	if len(sel.Targets) == 0 {
+		// Normalize refuses an empty list; a spec built in code that skipped it
+		// resolves to nothing rather than panicking on the index below.
+		return ""
+	}
+	if sel.Strategy != config.SelectorWarm {
+		return sel.Targets[0]
+	}
+	loaded := map[string]bool{}
+	list, _, _ := s.allModels(ctx)
+	for _, m := range list {
+		if m.Loaded {
+			loaded[m.ID] = true
+		}
+	}
+	for _, target := range sel.Targets {
+		if loaded[s.alias(target)] {
+			return target
+		}
+	}
+	for _, target := range sel.Targets {
+		id := s.alias(target)
+		b, err := s.resolve(ctx, id)
+		if err != nil {
+			continue
+		}
+		if rd, ok := b.(backend.Readiness); ok && rd.Ready(id) {
+			return target
+		}
+	}
+	return sel.Targets[0]
+}
+
+// alias resolves an id a client asked for to the model it names. Routing and
+// resolution use the canonical id; the requested id stays the one a log line,
+// a metric and the answer report, because that is what the caller can look up
+// in its own code. An id that is no alias answers itself.
+func (s *Server) alias(id string) string {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.cfg == nil {
+		return id
+	}
+	if canonical, ok := s.cfg.AliasOf(id); ok {
+		return canonical
+	}
+	return id
+}
+
+// chatCandidates resolves a model and applies the caller's reach before a byte
+// is sent: the key's scope, and the daily ceiling for a request that may leave
+// this machine. The OpenAI route and the Ollama one both come through here, so
+// a key cannot reach more through one shape than the other.
+func (s *Server) chatCandidates(r *http.Request, model string) ([]candidate, error) {
+	cands, err := s.chainFor(r.Context(), model)
+	if err != nil {
+		return nil, err
+	}
+	if k, ok := keyFrom(r.Context()); ok {
+		allowed := make([]candidate, 0, len(cands))
+		for _, c := range cands {
+			if k.mayReach(c.b, c.id) {
+				allowed = append(allowed, c)
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, scopeRefusal(k, cands)
+		}
+		cands = allowed
+	}
+	// Pause is maintenance for the backends on this machine only. A cloud or
+	// node candidate keeps answering: a paused hub must not silently spend
+	// money, and it must not refuse a backup the operator declared. Only a
+	// chain with nothing left on it is refused.
+	if s.paused.Load() {
+		awake := make([]candidate, 0, len(cands))
+		for _, c := range cands {
+			if backend.IsRemote(c.b) {
+				awake = append(awake, c)
+			}
+		}
+		if len(awake) == 0 {
+			return nil, errPaused
+		}
+		cands = awake
+	}
+	reachesRemote := false
+	for i, c := range cands {
+		if !backend.IsRemote(c.b) {
+			continue
+		}
+		if i == 0 || s.routeOn(model, "start_failed") || s.routeOn(model, "http_error") {
+			reachesRemote = true
+			break
+		}
+	}
+	if reachesRemote {
+		if e, ok := entryFrom(r.Context()); ok && e.day != nil && !e.day.take() {
+			return nil, errDailyLimit
+		}
+	}
+	return cands, nil
+}
+
+// scopeRefusal says which half of a key's reach said no: a backend the key may
+// use but a model it may not is told so, instead of being sent looking for a
+// backend that was never the problem.
+func scopeRefusal(k Key, cands []candidate) error {
+	for _, c := range cands {
+		if k.allows(c.b) {
+			return errModelScope
+		}
+	}
+	return errKeyScope
 }
 
 // candidate is one backend and the id it knows the model by.
@@ -648,9 +1177,18 @@ func (s *Server) openChat(r *http.Request, model string, cands []candidate, payl
 		if c.id != model {
 			body = backend.RenameModel(payload, c.id)
 		}
+		// A model already at its cap is refused before the call, not after the
+		// llama-server has queued it. The refusal is not a fallback trigger: a
+		// second candidate chosen for spare capacity would answer from a model
+		// the route never sent the request to.
+		release, limit, admitted := s.admit(c.b.Name(), c.id)
+		if !admitted {
+			return nil, c, skipped, &concurrencyError{backend: c.b.Name(), model: c.id, limit: limit}
+		}
 		resp, err := c.b.OpenChat(r.Context(), c.id, body)
 		last := i == len(cands)-1
 		if err != nil {
+			release()
 			lastErr = err
 			if errors.Is(err, backend.ErrNoBudget) || errors.Is(err, backend.ErrUnsupported) {
 				return nil, c, skipped, err
@@ -664,9 +1202,11 @@ func (s *Server) openChat(r *http.Request, model string, cands []candidate, payl
 		if resp.StatusCode != http.StatusOK && !last && s.routeOn(model, "http_error") {
 			skipped = append(skipped, c.id+": "+resp.Status)
 			_ = resp.Body.Close()
+			release()
 			lastErr = fmt.Errorf("%s answered %s", c.id, resp.Status)
 			continue
 		}
+		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 		return resp, c, skipped, nil
 	}
 	if lastErr == nil {
@@ -753,15 +1293,27 @@ func sanitizeHeader(v string) string {
 	return strings.NewReplacer("\r", "", "\n", "").Replace(v)
 }
 
+// errorBody is the one shape a refusal from this hub arrives in. src names the
+// layer that said no, so a client that also calls the backends directly can
+// tell this hub's answer from one of theirs. It is a struct rather than a map
+// because the key order is part of the shape a reader sees: src first.
+type errorBody struct {
+	Src   string       `json:"src"`
+	Error errorMessage `json:"error"`
+}
+
+type errorMessage struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+}
+
 func writeError(w http.ResponseWriter, status int, typ, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    typ,
-			"code":    code,
-		},
+	_ = json.NewEncoder(w).Encode(errorBody{
+		Src:   "modelmux",
+		Error: errorMessage{Message: message, Type: typ, Code: code},
 	})
 }

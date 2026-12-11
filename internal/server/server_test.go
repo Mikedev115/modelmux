@@ -10,12 +10,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Mikedev115/modelmux/internal/backend"
 	"github.com/Mikedev115/modelmux/internal/config"
+	"github.com/Mikedev115/modelmux/internal/hub"
 )
 
 type fakeBackend struct {
@@ -630,5 +634,292 @@ func TestDailyLimitCoversRemoteBackends(t *testing.T) {
 	// Local models are not what the ceiling protects.
 	if rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", `{"model":"m","messages":[]}`); rec.Code != http.StatusOK {
 		t.Fatalf("local request: %d, body = %s", rec.Code, rec.Body)
+	}
+}
+
+// embedBackend is the same fake with the two optional routes the hub probes
+// for; a plain fakeBackend is a backend that serves neither.
+type embedBackend struct {
+	*fakeBackend
+	embed func(ctx context.Context, id string, body []byte) (*http.Response, error)
+	rank  func(ctx context.Context, id string, body []byte) (*http.Response, error)
+}
+
+func (e *embedBackend) Embed(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return e.embed(ctx, id, body)
+}
+
+func (e *embedBackend) Rerank(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return e.rank(ctx, id, body)
+}
+
+func answer(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestEmbeddingsGoToTheBackendThatServesThem(t *testing.T) {
+	fb := &fakeBackend{
+		name:   "fake",
+		ids:    map[string]bool{"bge": true},
+		models: []backend.ModelInfo{{ID: "bge", Backend: "fake", Capabilities: []string{backend.CapEmbedding}}},
+	}
+	var gotID, gotBody string
+	eb := &embedBackend{fakeBackend: fb, embed: func(_ context.Context, id string, body []byte) (*http.Response, error) {
+		gotID, gotBody = id, string(body)
+		return answer(`{"object":"list","model":"bge","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}]}`), nil
+	}}
+	s := New([]backend.Backend{eb}, "", "test")
+
+	rec := do(t, s, http.MethodPost, "/v1/embeddings", "", `{"model":"bge","input":"hello"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body)
+	}
+	if gotID != "bge" || !strings.Contains(gotBody, `"input":"hello"`) {
+		t.Errorf("backend saw id %q body %q", gotID, gotBody)
+	}
+	if got := rec.Header().Get("X-Modelmux-Backend"); got != "fake" {
+		t.Errorf("backend header = %q", got)
+	}
+	if !strings.Contains(rec.Body.String(), `"embedding"`) {
+		t.Errorf("body = %s", rec.Body)
+	}
+}
+
+func TestEmbeddingsRefusedWhenTheBackendCannot(t *testing.T) {
+	s, _ := newTestServer("")
+	rec := do(t, s, http.MethodPost, "/v1/embeddings", "", `{"model":"m1","input":"hello"}`)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "does not serve embeddings") {
+		t.Errorf("body = %s", rec.Body)
+	}
+}
+
+func TestRerankIsProxied(t *testing.T) {
+	fb := &fakeBackend{
+		name:   "fake",
+		ids:    map[string]bool{"rr": true},
+		models: []backend.ModelInfo{{ID: "rr", Backend: "fake", Capabilities: []string{backend.CapRerank}}},
+	}
+	eb := &embedBackend{fakeBackend: fb, rank: func(_ context.Context, id string, body []byte) (*http.Response, error) {
+		return answer(`{"model":"rr","object":"rerank","results":[{"index":0,"relevance_score":0.9}]}`), nil
+	}}
+	s := New([]backend.Backend{eb}, "", "test")
+
+	rec := do(t, s, http.MethodPost, "/v1/rerank", "", `{"model":"rr","query":"q","documents":["a","b"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "relevance_score") {
+		t.Errorf("body = %s", rec.Body)
+	}
+}
+
+func TestRerankRefusedWhenTheBackendCannot(t *testing.T) {
+	s, _ := newTestServer("")
+	rec := do(t, s, http.MethodPost, "/v1/rerank", "", `{"model":"m1","query":"q","documents":["a"]}`)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "does not serve rerank") {
+		t.Errorf("body = %s", rec.Body)
+	}
+}
+
+// configuredModel is a configuration the server reads for what it declares
+// about a model: an alias map and hidden flags come from Normalize, so a test
+// builds the file rather than a struct it could not fill in.
+func configuredModel(t *testing.T, m config.LlamaModel) *config.Config {
+	t.Helper()
+	if m.Path == "" {
+		m.Path = filepath.Join(t.TempDir(), m.ID+".gguf")
+	}
+	cfg := &config.Config{LlamaCPP: []config.LlamaCPPSpec{{
+		Name: "fake", Binary: "llama-server", Models: []config.LlamaModel{m},
+	}}}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	return cfg
+}
+
+func listedIDs(t *testing.T, s *Server) []string {
+	t.Helper()
+	rec := do(t, s, http.MethodGet, "/v1/models", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("models: %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Data []modelEntry `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(out.Data))
+	for _, m := range out.Data {
+		ids = append(ids, m.ID)
+	}
+	return ids
+}
+
+// A request for an alias is served by the model it names: every candidate is
+// resolved under the canonical id, the body is handed over under that id, and
+// /v1/models lists the alias beside the model so a client can pick it.
+func TestAliasResolvesToModel(t *testing.T) {
+	s, fb := newTestServer("")
+	var mu sync.Mutex
+	var ids []string
+	var bodies []string
+	fb.open = func(_ context.Context, id string, body []byte) (*http.Response, error) {
+		mu.Lock()
+		ids = append(ids, id)
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`)),
+		}, nil
+	}
+	s.SetConfig("", configuredModel(t, config.LlamaModel{ID: "m1", Port: 18091, Aliases: []string{"fast"}}))
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"fast","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat to alias: %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Fatalf("answer = %s", rec.Body)
+	}
+	mu.Lock()
+	if len(ids) != 1 || ids[0] != "m1" {
+		mu.Unlock()
+		t.Fatalf("backend asked for %q, want the canonical m1", ids)
+	}
+	if want := `"model":"m1"`; !strings.Contains(bodies[0], want) {
+		mu.Unlock()
+		t.Fatalf("body sent upstream = %s, want %s", bodies[0], want)
+	}
+	mu.Unlock()
+
+	if got := listedIDs(t, s); len(got) != 2 || got[0] != "m1" || got[1] != "fast" {
+		t.Fatalf("models = %v, want [m1 fast]", got)
+	}
+}
+
+// Hidden keeps a model and its aliases out of the list a client picks from; it
+// stays callable by every id it has.
+func TestHiddenModelIsCallableButUnlisted(t *testing.T) {
+	s, _ := newTestServer("")
+	s.SetConfig("", configuredModel(t, config.LlamaModel{ID: "m1", Port: 18092, Hidden: true, Aliases: []string{"fast"}}))
+
+	if got := listedIDs(t, s); len(got) != 0 {
+		t.Fatalf("models = %v, want none: m1 is hidden", got)
+	}
+	for _, id := range []string{"m1", "fast"} {
+		rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"`+id+`","messages":[]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat to %s: %d %s", id, rec.Code, rec.Body)
+		}
+	}
+}
+
+// The name a server knows the model by is written into the body only. Routing,
+// the log line and the metric keep the id the client asked for. The entry that
+// declares the name is a llama.cpp one and an Ollama backend serves the same
+// id, which is the case that makes the lookup hub.Build's to install: the id,
+// not the backend, is what the operator declared the name against.
+func TestUseModelNameRewritesOnlyTheBody(t *testing.T) {
+	var mu sync.Mutex
+	var upstream []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = io.WriteString(w, `{"models":[{"name":"m1"}]}`)
+		case "/v1/chat/completions":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("upstream body: %v", err)
+			}
+			mu.Lock()
+			upstream = append(upstream, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	gguf := filepath.Join(t.TempDir(), "m1.gguf")
+	if err := os.WriteFile(gguf, []byte("GGUF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Ollama: []config.OllamaSpec{{Name: "local", BaseURL: ts.URL}},
+		LlamaCPP: []config.LlamaCPPSpec{{Name: "gpu", Binary: "llama-server", Models: []config.LlamaModel{{
+			ID: "m1", Path: gguf, Port: 18093, UseModelName: "upstream-name",
+		}}}},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	list, err := hub.Build(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(list, "", "test")
+	s.SetConfig("", cfg)
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "", `{"model":"m1","messages":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat: %d %s", rec.Code, rec.Body)
+	}
+	// Routing kept the requested id: the Ollama backend is the one that answered.
+	if got := rec.Header().Get("X-Modelmux-Backend"); got != "local" {
+		t.Fatalf("backend = %q, want local", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(upstream) != 1 {
+		t.Fatalf("upstream calls = %d, want 1", len(upstream))
+	}
+	if got := upstream[0]["model"]; got != "upstream-name" {
+		t.Fatalf("upstream model = %v, want upstream-name", got)
+	}
+	// The audit line and the metric are keyed by what the client asked for.
+	samples, _ := s.metrics.samples()
+	if len(samples) != 1 || samples[0].model != "m1" {
+		t.Fatalf("metrics = %+v, want one sample for m1", samples)
+	}
+}
+
+func TestStateReportsModelCapabilities(t *testing.T) {
+	fb := &fakeBackend{
+		name:   "fake",
+		ids:    map[string]bool{"bge": true},
+		models: []backend.ModelInfo{{ID: "bge", Backend: "fake", Capabilities: []string{backend.CapEmbedding}}},
+	}
+	s := New([]backend.Backend{fb}, "", "test")
+	rec := do(t, s, http.MethodGet, "/hub/v1/state", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var out struct {
+		Models []struct {
+			ID           string   `json:"id"`
+			Capabilities []string `json:"capabilities"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Models) != 1 || len(out.Models[0].Capabilities) != 1 || out.Models[0].Capabilities[0] != backend.CapEmbedding {
+		t.Fatalf("models = %+v", out.Models)
 	}
 }

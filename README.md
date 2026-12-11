@@ -8,8 +8,10 @@ Point any OpenAI client (Aetox included) at `http://<this-machine>:11435/v1`
 and it sees every model you can serve, under one address and one key per client.
 
 Status: 0.3.0. The Ollama path is exercised end to end on Windows against
-Ollama 0.33.2. The llama.cpp path is covered by tests with a fake process; it
-has not been run against a real `llama-server.exe` on this machine. The
+Ollama 0.33.2. The llama.cpp path — spawn, health, chat and the idle stop — is
+covered end to end against `cmd/fake-model`, a real process the tests build and
+start, and against a real `llama-server` when `MODELMUX_LLAMA_SERVER` and
+`MODELMUX_GGUF` name a binary and weights (that test skips without them). The
 Anthropic and Google adapters are covered by tests against recorded shapes;
 neither has been called with a real key from here.
 
@@ -21,6 +23,16 @@ neither has been called with a real key from here.
 - `POST /v1/chat/completions` — routed to the backend that serves the model,
   or along a route's candidate list, streamed through as the backend sends it.
   The answer carries `X-Modelmux-Backend`, the backend that answered.
+- `POST /v1/embeddings` and `POST /v1/rerank` — served by the one backend that
+  offers them: Ollama answers embeddings, llama.cpp answers both, another node
+  answers whatever it serves. A backend that cannot is refused with `501`
+  instead of a translated guess.
+- **Ollama's own API** — `/api/version`, `/api/tags`, `/api/ps`, `/api/show`,
+  `/api/chat` and `/api/generate` answer from the same hub, so
+  `OLLAMA_HOST=http://<machine>:11435 ollama list` and `ollama run` work
+  against it. A request carrying tools or images is refused with `400`: this
+  translation does not carry them yet, and a field dropped in silence would
+  answer a different question.
 - `GET /hub/v1/state` — machine facts, models, each backend's memory budget
   and the routes, for a client that wants to know before asking.
 - `GET /` — a small web UI over the same state: Overview, Models, Backends,
@@ -32,11 +44,46 @@ neither has been called with a real key from here.
   OpenAI routes and the same state route, so no second protocol.
 - **Keys** — one bearer per client, each limited to the backends it may reach
   and optionally to a number of requests a minute.
+- **Per-model key scope** — `keys[].scope` also takes `model:<glob>`, so one
+  client reaches `model:qwen*` and nothing else on a backend it may use; the
+  listing hides what the key would be refused.
+- **Selectors** — `selectors` names a virtual model id that resolves to one of
+  several configured models: `pin` always the first target, `warm` the first
+  one already loaded, so a client asks for "fast" and the hub picks what is
+  free today.
 - **Cloud as a backup** — Anthropic and Google adapters translate to and from
   the OpenAI shape. Their keys live in this machine's environment only.
+- **Waiting instead of refusing** — when `budget_mb` is held by models that are
+  still answering, a new model waits its turn for one of them to go idle
+  instead of being refused with `503` over memory that is about to come free.
+  Only a model larger than the whole budget is refused.
+- **A cold model says so** — a streaming request for a model that must load
+  first gets `X-Modelmux-Loading: 1` and a `: loading <model>` comment in the
+  stream until the first token, so a client can say "loading" rather than show
+  a spinner with no explanation.
+- **A concurrency cap per model** — `concurrency_limit` answers the request over
+  the cap with `429` and `Retry-After`, instead of queueing it behind a backend
+  that has no slot for it.
+- **Operator routes** — `/hub/v1/running` (what is loaded, in flight, its cap and
+  the ids a request can be cancelled by), `/hub/v1/logs` (the hub's own log
+  tail), `/hub/v1/metrics` (Prometheus text) and `/hub/v1/events` (the state,
+  pushed as server-sent events only when it changes).
+- **Per-model control in `hub.json`** — `aliases` (more ids reaching one model),
+  `hidden`, `use_model_name`, `filters`, `protect`, `capabilities`, and
+  per-model timeouts such as `idle_timeout` and `start_timeout`.
+- **More than chat** — `/v1/responses` is forwarded untranslated to the backend
+  that serves the model, and admin `/upstream/{backend}/{path...}` relays a
+  backend's own routes (llama.cpp's `/slots`, Ollama's `/api/ps`) for the times
+  the hub's answer is not enough.
+- **Maintenance and memory** — `POST /hub/v1/pause` and `/hub/v1/resume` stop the
+  models on this machine without stopping the hub; `POST
+  /hub/v1/models/{id}/unload` frees one model's memory now instead of at its
+  idle timeout.
+- **`modelmux schema`** — the JSON Schema of `hub.json`, for an editor or an
+  agent that has to write one without guessing.
 
 Not here: it downloads no model (`ollama pull`, `-hf`, `lms get` already do),
-it implements no inference, and it has no auto-discovery.
+it implements no inference, it has no RAG, and it has no auto-discovery.
 
 ## Quickstart (Windows, Ollama already installed)
 
@@ -78,6 +125,7 @@ usage, 3 invalid configuration, 4 auth refused).
 | `modelmux keys list\|add\|rm` | the credentials clients present |
 | `modelmux routes list\|add\|rm` | which candidates serve a model name |
 | `modelmux status` / `modelmux models` | what the running hub serves / what a client sees |
+| `modelmux schema` | the JSON Schema of `hub.json`, for an editor or an agent |
 
 Backends are applied through the hub's own admin routes when one is answering,
 so a change lands without a restart and rewrites the same `hub.json`. Keys and
@@ -96,7 +144,7 @@ configuration; it is never written anywhere. The full reference is
 | `token_env` | environment variable holding the single bearer token, default `MODELMUX_TOKEN` |
 | `ollama[]` | `name`, `base_url` (default `http://127.0.0.1:11434`), `prefix`, `remote`. The hub never starts it |
 | `llamacpp[]` | `name`, `binary`, `prefix`, `idle_timeout` (default `15m`), `start_timeout` (default `2m`), `budget_mb`, `models[]` |
-| `llamacpp[].models[]` | `id`, `path` (GGUF), `port`, `ctx`, `ngl`, `ram_mb`, `args[]`. One process per model |
+| `llamacpp[].models[]` | `id`, `path` (GGUF), `port`, `ctx`, `ngl`, `ram_mb`, `args[]`, `kind` (`chat`, `embedding` or `rerank`; default `chat`). One process per model |
 | `nodes[]` | `name`, `base_url`, `key_env`, `prefix`. Another modelmux; always counts as remote |
 | `anthropic[]` | `name`, `key_env`, `base_url`, `prefix`, `version`, `max_tokens`, `models[]` |
 | `google[]` | `name`, `key_env`, `base_url`, `prefix`, `max_tokens`, `models[]` |
@@ -156,9 +204,10 @@ Open `http://<this-machine>:11435/` in a browser. The five pages answer from
   it holds against `budget_mb`, and a warning when it lists nothing.
 - **Routes** — each route's candidates in order, its fallback triggers, and a
   warning outline on a candidate that lives off this machine.
-- **Try** — pick a model, send a question, and read the answer with the backend
-  that produced it and how long it took (`stream: false`, so a cold model shows
-  "waiting for the first token" until it answers).
+- **Try** — pick a chat model, send a question, and read the answer with the
+  backend that produced it and how long it took (`stream: false`, so a cold
+  model shows "waiting for the first token" until it answers). The list leaves
+  out a model that cannot answer chat, so the first press cannot fail on one.
 
 The **Dark** / **Light** button in the header switches the palette and remembers
 the choice in this browser; with no choice made it follows the system setting.
@@ -243,9 +292,14 @@ the two routes it already calls.
   startup names the backend when several models have no budget.
 - The budget covers llama.cpp models on the machine that runs them. Ollama
   manages its own memory.
-- Only `/v1/models` and `/v1/chat/completions` — no `/v1/completions` and no
-  `/v1/embeddings`, so an embedding model such as `bge-m3` is listed but cannot
-  be called through the hub yet.
+- Five OpenAI routes only: `/v1/models`, `/v1/chat/completions`,
+  `/v1/embeddings`, `/v1/rerank` and `/v1/responses` (forwarded untranslated).
+  There is no `/v1/completions`; an embedding model such as `bge-m3` is called
+  through `/v1/embeddings` when its backend serves embeddings (Ollama does), and
+  a backend that does not is a `501`, never a translation.
+- The Ollama shape covers reads and chat only. `/api/embed`, `/api/pull`,
+  `/api/delete`, `/api/create` and tool or image parts are not implemented, so
+  a client that needs those still talks to Ollama itself.
 - TLS is a certificate you provide: no ACME, no rotation. An expired file is a
   hub that stops answering.
 - The web UI polls `/hub/v1/state` every three seconds while its tab is
@@ -253,11 +307,11 @@ the two routes it already calls.
 - No auto-discovery: backends are listed in `hub.json`.
 - Keys and routes are not live-editable: their commands write `hub.json` and
   report `restart_required`. Backends are applied live through the hub.
-- GitHub Actions runs `go vet` and the tests on Linux, macOS and Windows, and builds static binaries for five targets; a `v*` tag publishes them with a `SHA256SUMS.txt`. There is no licence file yet.
+- GitHub Actions runs `go vet` and the tests on Linux, macOS and Windows, and builds static binaries for five targets; a `v*` tag publishes them with a `SHA256SUMS.txt`. The licence is MIT (`LICENSE`).
 
 ## Later
 
 - Measure `tok_per_sec` from a backend's own timing.
-- `/v1/embeddings` and `/v1/completions` pass-through.
+- `/v1/completions` pass-through.
 - Tool-call translation for the adapters, when a client needs it.
 - autocert, for a hub with a real domain name.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -210,6 +211,16 @@ func cloneConfig(c config.Config) config.Config {
 	out.LlamaCPP = append([]config.LlamaCPPSpec(nil), c.LlamaCPP...)
 	for i := range out.LlamaCPP {
 		out.LlamaCPP[i].Models = append([]config.LlamaModel(nil), c.LlamaCPP[i].Models...)
+		for j := range out.LlamaCPP[i].Models {
+			if md := c.LlamaCPP[i].Models[j].Metadata; len(md) > 0 {
+				out.LlamaCPP[i].Models[j].Metadata = maps.Clone(md)
+			}
+		}
+	}
+	out.Selectors = make(map[string]config.Selector, len(c.Selectors))
+	for name, sel := range c.Selectors {
+		sel.Targets = append([]string(nil), sel.Targets...)
+		out.Selectors[name] = sel
 	}
 	out.Routes = append([]config.Route(nil), c.Routes...)
 	for i := range out.Routes {
