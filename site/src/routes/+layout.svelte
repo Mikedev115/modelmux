@@ -2,7 +2,7 @@
   import "../app.css";
   import { page } from "$app/state";
   import type { LayoutProps } from "./$types";
-  import { dict } from "#lib/i18n/index.ts";
+  import { dict, LANG_TAG } from "#lib/i18n/index.ts";
   import { langOf } from "#lib/lang.ts";
   import { routeOf } from "#lib/route.ts";
   import { buildHead } from "#lib/head.ts";
@@ -17,6 +17,12 @@
   const head = $derived(
     buildHead(lang, route.section === "docs" ? "docs" : "home", route.section === "docs" ? route.slug : undefined),
   );
+
+  // app.html's %lang% is only replaced at prerender time; client-side language
+  // switches must update the live attribute too.
+  $effect(() => {
+    document.documentElement.lang = LANG_TAG[lang];
+  });
 </script>
 
 <svelte:head>
