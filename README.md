@@ -36,7 +36,7 @@ neither has been called with a real key from here.
 - `GET /hub/v1/state` — machine facts, models, each backend's memory budget
   and the routes, for a client that wants to know before asking.
 - `GET /` — a small web UI over the same state: Overview, Models, Backends,
-  Routes and Try. Served from the binary; no build step and no CDN.
+  Routes, Settings and Try. Served from the binary; no build step and no CDN.
 - **Placement** — a llama.cpp model starts when its first request arrives; when
   a new one would exceed `budget_mb`, the least recently used idle model is
   stopped first. Ollama loads and unloads its own models; the hub only routes.
@@ -148,6 +148,7 @@ configuration; it is never written anywhere. The full reference is
 | `nodes[]` | `name`, `base_url`, `key_env`, `prefix`. Another modelmux; always counts as remote |
 | `anthropic[]` | `name`, `key_env`, `base_url`, `prefix`, `version`, `max_tokens`, `models[]` |
 | `google[]` | `name`, `key_env`, `base_url`, `prefix`, `max_tokens`, `models[]` |
+| `openai[]` | `name`, `base_url` (API root incl. version, e.g. `http://127.0.0.1:10100/inference/v1`), `key_env`, `prefix`, `remote`. An OpenAI-compatible server (Magnitude, LM Studio, vLLM); the hub never starts it; models are read from `GET {base_url}/models` |
 | `routes[]` | `model` the client asks for, `chain[]` of candidate ids, `on[]` of triggers |
 | `keys[]` | `name`, `token_env`, `scope[]` (`local`, `remote`, `admin`, or a backend name), `rpm`, `daily_requests` |
 
@@ -191,9 +192,10 @@ machine's own.
 
 ## Web UI
 
-Open `http://<this-machine>:11435/` in a browser. The five pages answer from
-`/hub/v1/state` and the Try page sends one real request to
-`/v1/chat/completions`, so what it shows is what a client gets.
+Open `http://<this-machine>:11435/` in a browser. The pages answer from
+`/hub/v1/state`; the Settings page reads `/hub/v1/config` for an admin, and the
+Try page sends one real request to `/v1/chat/completions`, so what it shows is
+what a client gets.
 
 - **Overview** — version, host, uptime, how many models are listed and loaded,
   each backend's memory ceiling, and any model id two backends both claim.
@@ -201,16 +203,24 @@ Open `http://<this-machine>:11435/` in a browser. The five pages answer from
   size; a filter, and a popup with one model's facts that closes on Esc, on
   Close, or on a click outside it.
 - **Backends** — one card per entry in `hub.json`: local or remote, the memory
-  it holds against `budget_mb`, and a warning when it lists nothing.
+  it holds against `budget_mb`, and a warning when it lists nothing. The edit
+  form covers every field of every backend kind, nested llama.cpp models, env,
+  filters and metadata included.
 - **Routes** — each route's candidates in order, its fallback triggers, and a
   warning outline on a candidate that lives off this machine.
+- **Settings** — admin-only forms for the hub listener (`bind`, `token_env`,
+  `tls_cert`, `tls_key`, `allow_plaintext`), keys, routes and selectors; a key
+  shows only its `token_env` name and never a token. Non-admin keys see a
+  read-only summary. Backends still apply live; these four answer
+  `restart_required` and take effect when modelmux restarts.
 - **Try** — pick a chat model, send a question, and read the answer with the
   backend that produced it and how long it took (`stream: false`, so a cold
   model shows "waiting for the first token" until it answers). The list leaves
   out a model that cannot answer chat, so the first press cannot fail on one.
 
 The **Dark** / **Light** button in the header switches the palette and remembers
-the choice in this browser; with no choice made it follows the system setting.
+the choice in this browser; with no choice made the page starts in the dark
+theme rather than following the system setting.
 The language menu lists every language in `internal/server/ui/i18n.js` — Thai
 and English ship today — and a first visit follows the browser's own language.
 Adding a language is one object in that file with its own `_name`; a key missing
@@ -228,10 +238,15 @@ the backends are rebuilt from it, `hub.json` is rewritten, and the previous
 backends are closed, so a llama.cpp model that was loaded is stopped. A key
 needs `admin` in its `scope` to write; a hub with no keys lets this machine
 write and nobody else. The write routes are `GET /hub/v1/config`,
-`POST /hub/v1/backends`, `DELETE /hub/v1/backends/{kind}/{name}` and
-`POST /hub/v1/backends/test`, and all four refuse a key without `admin`.
-Everything else is read-only: the page does not load or unload a model and it
-keeps no request log.
+`POST /hub/v1/backends`, `DELETE /hub/v1/backends/{kind}/{name}`,
+`POST /hub/v1/backends/test`, `POST /hub/v1/settings`, `POST /hub/v1/keys`,
+`DELETE /hub/v1/keys/{name}`, `POST /hub/v1/routes`,
+`DELETE /hub/v1/routes/{model}`, `POST /hub/v1/selectors` and
+`DELETE /hub/v1/selectors/{name}`; all of them refuse a key without `admin`.
+Every write goes through the same validation, build and atomic save, and the
+settings, keys, routes and selectors answers say `restart_required` because
+the running hub reads them at start. Everything else is read-only: the page
+does not load or unload a model and it keeps no request log.
 
 ## Security model
 

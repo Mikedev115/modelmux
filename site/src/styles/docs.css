@@ -1,0 +1,453 @@
+/* Documentation pages: sidebar, on-this-page, prose, tables and pager.
+   Every colour comes from tokens.css; shared buttons, cards and code-block
+   chrome come from components.css. */
+
+.docs-shell {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr) 180px;
+  gap: clamp(20px, 2.4vw, 32px);
+  align-items: start;
+  padding-block: clamp(24px, 4vw, 48px) clamp(36px, 5vw, 64px);
+}
+
+.docs-side {
+  position: sticky;
+  top: 82px;
+  min-width: 0;
+}
+
+.docs-side-summary {
+  display: none;
+}
+
+.docs-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.docs-side-details:not([open]) > .docs-nav {
+  display: none;
+}
+
+.docs-side-group ul {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.docs-side-label {
+  margin: 0 0 6px;
+  padding: 0 10px;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.docs-side a {
+  display: block;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.4;
+  text-decoration: none;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.docs-side a:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.docs-side a[aria-current] {
+  background: var(--control);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.docs-article {
+  min-width: 0;
+  color: var(--ink-2);
+  font-size: 15px;
+  line-height: 1.72;
+}
+
+.docs-article > :first-child {
+  margin-top: 0;
+}
+
+.docs-article h1,
+.docs-article h2,
+.docs-article h3,
+.docs-article h4 {
+  color: var(--ink);
+  scroll-margin-top: 84px;
+}
+
+.docs-article h1 {
+  margin: 0 0 18px;
+  font-size: clamp(1.85rem, 3.4vw, 2.5rem);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+}
+
+.docs-article h2 {
+  margin: 36px 0 12px;
+  font-size: clamp(1.3rem, 2vw, 1.6rem);
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.docs-article h3 {
+  margin: 26px 0 8px;
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.docs-article h4 {
+  margin: 22px 0 6px;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.docs-article p {
+  margin: 12px 0;
+}
+
+.docs-article strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.docs-article a {
+  color: var(--ink);
+  text-decoration-color: var(--line-strong);
+}
+
+.docs-article a:hover {
+  text-decoration-color: var(--ink-2);
+}
+
+.docs-article ul,
+.docs-article ol {
+  margin: 12px 0;
+  padding-left: 1.45em;
+}
+
+.docs-article li {
+  margin: 4px 0;
+}
+
+.docs-article li > p {
+  margin: 6px 0;
+}
+
+.docs-article blockquote {
+  margin: 16px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
+.docs-article hr {
+  margin: 28px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.docs-article code {
+  font-size: 0.88em;
+}
+
+.docs-article :not(pre) > code {
+  overflow-wrap: anywhere;
+}
+
+.docs-article pre {
+  max-width: 100%;
+  margin: 16px 0;
+  padding: 13px 14px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--well);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.docs-article pre code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  white-space: pre;
+}
+
+.code-frame {
+  position: relative;
+  max-width: 100%;
+  margin: 16px 0;
+}
+
+.code-frame pre {
+  margin: 0;
+  padding-right: 78px;
+}
+
+.code-frame .code-copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  background: var(--surface);
+}
+
+.code-frame .copy-fallback {
+  top: 40px;
+  right: 8px;
+}
+
+.docs-article .table-scroll {
+  max-width: 100%;
+  margin: 18px 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+}
+
+.docs-article .table-scroll:focus-visible {
+  outline: 2px solid var(--ink-2);
+  outline-offset: 2px;
+}
+
+.docs-article table {
+  width: 100%;
+  min-width: 600px;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.docs-article th,
+.docs-article td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.docs-article th {
+  background: var(--well);
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.docs-article td {
+  color: var(--ink-2);
+}
+
+.docs-article tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.docs-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+
+.docs-toc {
+  position: sticky;
+  top: 82px;
+  min-width: 0;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+}
+
+.docs-toc-title {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.docs-toc ul {
+  margin: 0;
+  padding: 0;
+  border-left: 1px solid var(--line);
+  list-style: none;
+}
+
+.docs-toc li {
+  margin: 0;
+}
+
+.docs-toc a {
+  display: block;
+  margin-left: -1px;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-decoration: none;
+}
+
+.docs-toc a:hover {
+  border-left-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.docs-toc .docs-toc-h3 a {
+  padding-left: 22px;
+  font-size: 12px;
+}
+
+.docs-pager {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 36px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.docs-pager-link {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  text-decoration: none;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.docs-pager-link:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.docs-pager-next {
+  grid-column: 2;
+  text-align: right;
+}
+
+.docs-pager-label {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.docs-pager-title {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 1100px) {
+  .docs-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+    padding-block: clamp(20px, 4vw, 36px) clamp(32px, 5vw, 52px);
+  }
+
+  .docs-side {
+    position: static;
+  }
+
+  .docs-side-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 42px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .docs-side-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .docs-side-summary::after {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-right: 1.5px solid var(--ink-2);
+    border-bottom: 1.5px solid var(--ink-2);
+    transform: rotate(45deg);
+    transition: transform 140ms var(--ease);
+  }
+
+  .docs-side-details[open] > .docs-side-summary::after {
+    transform: rotate(-135deg);
+  }
+
+  .docs-side-details > .docs-nav {
+    margin-top: 12px;
+  }
+
+  .docs-toc {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .docs-article {
+    font-size: 14.5px;
+  }
+
+  .docs-article h1 {
+    font-size: clamp(1.65rem, 7vw, 2.1rem);
+  }
+
+  .docs-article h2 {
+    margin-top: 28px;
+  }
+
+  .docs-article pre {
+    font-size: 12px;
+  }
+
+  .docs-pager {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .docs-pager-next {
+    grid-column: auto;
+    text-align: left;
+  }
+}

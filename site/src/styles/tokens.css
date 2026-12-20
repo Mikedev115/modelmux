@@ -1,0 +1,155 @@
+/* Design tokens copied verbatim from internal/server/ui/app.css:73-156 (dark
+   :root and :root[data-theme="light"]) and the eight @font-face rules from
+   app.css:8-71, with their URLs pointed at the site's own /modelmux/fonts/.
+   The hub is the source: change tokens there first.
+   site/test/tokens.test.ts compares these values with the hub stylesheet. */
+
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-thai-400.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-latin-400.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-thai-500.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-latin-500.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-thai-600.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-latin-600.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-thai-700.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai Looped";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/modelmux/fonts/plex-thai-looped-latin-700.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0b0b0d;
+  --dot: rgba(255, 255, 255, 0.065);
+  --surface: #141417;
+  --surface-hover: #19191d;
+  --well: #0d0d10;
+  --control: #1e1e23;
+  --control-hover: #28282f;
+  --control-active: #31313a;
+  --ink: #f4f4f5;
+  --ink-2: #a1a1aa;
+  --dim: #71717a;
+  --line: #232329;
+  --line-strong: #34343e;
+  --line-dash: #2b2b34;
+  --primary-bg: #f4f4f5;
+  --primary-ink: #0b0b0d;
+  --primary-hover: #ffffff;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --ok-line: rgba(52, 211, 153, 0.32);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --warn-line: rgba(245, 158, 11, 0.36);
+  --bad: #f87171;
+  --bad-soft: rgba(248, 113, 113, 0.12);
+  --bad-line: rgba(248, 113, 113, 0.35);
+  --shadow-card: 0 12px 36px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-hero: 0 24px 60px rgba(0, 0, 0, 0.6), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+  --shadow-modal: 0 28px 80px rgba(0, 0, 0, 0.72);
+  --glass: rgba(11, 11, 13, 0.8);
+  --wire: #4a4a56;
+  --wire-active: #a1a1aa;
+  --wire-glow: #f4f4f5;
+  --skel-a: #18181c;
+  --skel-b: #24242b;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --sans: "IBM Plex Sans Thai Looped", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Thai", "Sarabun", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --dot: rgba(15, 23, 42, 0.08);
+  --surface: #ffffff;
+  --surface-hover: #fafafb;
+  --well: #f1f2f5;
+  --control: #eceef2;
+  --control-hover: #e2e5eb;
+  --control-active: #d7dbe3;
+  --ink: #111215;
+  --ink-2: #52525b;
+  --dim: #71717a;
+  --line: #e2e4e9;
+  --line-strong: #c8ccd4;
+  --line-dash: #cfd3dc;
+  --primary-bg: #141417;
+  --primary-ink: #ffffff;
+  --primary-hover: #27272d;
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.1);
+  --ok-line: rgba(5, 150, 105, 0.32);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --warn-line: rgba(217, 119, 6, 0.38);
+  --bad: #dc2626;
+  --bad-soft: rgba(220, 38, 38, 0.09);
+  --bad-line: rgba(220, 38, 38, 0.35);
+  --shadow-card: 0 6px 20px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-hero: 0 18px 46px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.18);
+  --glass: rgba(244, 245, 247, 0.85);
+  --wire: #b8bdc7;
+  --wire-active: #52525b;
+  --wire-glow: #111215;
+  --skel-a: #e8eaef;
+  --skel-b: #f3f4f7;
+}

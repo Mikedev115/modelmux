@@ -58,6 +58,7 @@ starts the hub exactly as earlier versions did.
 | `node` | another modelmux on the network serves the models | `name`, `base_url`, `key_env` if that hub has keys |
 | `anthropic` | Claude is a declared backup; the prompt may leave this machine | `name`, `key_env`, `models[]` |
 | `google` | Gemini is a declared backup | `name`, `key_env`, `models[]` |
+| `openai` | a server that speaks only the OpenAI API — Magnitude, LM Studio, vLLM, an OpenAI-compatible API | `name`, `base_url` = the API root incl. version, such as `http://127.0.0.1:10100/inference/v1`; `key_env` when the server asks for a key, `remote` when another machine runs it |
 
 A model id two backends both serve is reported as a conflict and the first one
 keeps it; give one of them a `prefix` (`"desk:"`) instead of letting two
@@ -106,6 +107,11 @@ than `/health`. `aliases` are further ids that resolve here (`qwen` and
 {"kind": "google",
  "spec": {"name": "gemini", "key_env": "GEMINI_API_KEY",
           "prefix": "gemini:", "models": ["gemini-2.5-pro"]}}
+```
+
+```json
+{"kind": "openai",
+ "spec": {"name": "magnitude", "base_url": "http://127.0.0.1:10100/inference/v1"}}
 ```
 
 ## `hub.json` field reference
@@ -162,6 +168,11 @@ Defaults are what `Normalize` writes when the field is left out.
 | `anthropic[].models` | []string | — | required, non-empty, unique |
 | `google[].base_url` | string | `https://generativelanguage.googleapis.com` | |
 | `google[].max_tokens` | int | `4096` | |
+| `openai[].name` | string | — | required; one name across all kinds |
+| `openai[].base_url` | string | — | required, http(s); the API root including the version, such as `http://127.0.0.1:10100/inference/v1`; a trailing `/` is trimmed |
+| `openai[].key_env` | string | `""` | env holding the bearer key; empty means the server accepts requests without one; must match `^[A-Za-z_][A-Za-z0-9_]*$` |
+| `openai[].prefix` | string | `""` | must look like `"desk:"`; unique |
+| `openai[].remote` | bool | `false` | true = another machine; a local-only key cannot reach it |
 | `routes[].model` | string | — | model id a client asks for; unique |
 | `routes[].chain` | []string | — | non-empty; candidate model ids in order |
 | `routes[].on` | []string | `[]` | `start_failed`, `http_error`; empty = never |
@@ -225,6 +236,13 @@ what the route is for, not a bug to work around.
 | `POST /hub/v1/resume` | admin | `{"paused":false}` |
 | `GET /hub/v1/events` | admin | the `/hub/v1/state` body as server-sent events |
 | `POST /hub/v1/inflight/{id}/cancel` | admin | `{"cancelled":"<id>"}` |
+| `POST /hub/v1/settings` | admin | `{"ok":true,"restart_required":true}` |
+| `POST /hub/v1/keys` | admin | `{"ok":true,"restart_required":true}` |
+| `DELETE /hub/v1/keys/{name}` | admin | `{"ok":true,"restart_required":true}` |
+| `POST /hub/v1/routes` | admin | `{"ok":true,"restart_required":true}` |
+| `DELETE /hub/v1/routes/{model}` | admin | `{"ok":true,"restart_required":true}` |
+| `POST /hub/v1/selectors` | admin | `{"ok":true,"restart_required":true}` |
+| `DELETE /hub/v1/selectors/{name}` | admin | `{"ok":true,"restart_required":true}` |
 
 - `POST /v1/responses` is a passthrough only. The id is resolved and its
   concurrency slot taken as for chat, but the body and the answer are not
@@ -256,6 +274,16 @@ what the route is for, not a bug to work around.
   by SHA-256), and a `: ping` comment every 15 s so a proxy does not close an
   idle connection. There is no replay: a reconnecting client gets the current
   state, which is all a snapshot is.
+- `POST /hub/v1/settings`, `/hub/v1/keys`, `/hub/v1/routes` and
+  `/hub/v1/selectors` (with their `DELETE` forms) write the same `hub.json`
+  through the same validate, build and atomic save as a backend edit, and
+  answer `restart_required: true`: the running hub reads the listener, keys,
+  routes and selectors at start. `POST /hub/v1/settings` takes `bind`,
+  `token_env`, `tls_cert`, `tls_key` and `allow_plaintext`; the key body is a
+  `keys[]` entry (`token_env`, never a token), the route body a `routes[]`
+  entry, and the selector body `{"name","strategy","targets"}`. A delete of a
+  name the file does not hold is `404` (`no_such_key`, `no_such_route`,
+  `no_such_selector`).
 - `POST /hub/v1/inflight/{id}/cancel` stops one request and answers
   `{"cancelled":"<id>"}`. The id is `<model>-<n>`, listed in
   `GET /hub/v1/running` under that model's `ids` and in the request log line; a

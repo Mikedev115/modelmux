@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="modelmux">
+<rect x="1" y="1" width="30" height="30" rx="8" fill="#141418" stroke="#2d2d35" stroke-width="1.5"/>
+<path d="M8.5 22.5V10.5L16 17.5L23.5 10.5V22.5" fill="none" stroke="#f4f4f5" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="16" cy="22.5" r="1.6" fill="#f4f4f5"/>
+</svg>

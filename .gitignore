@@ -8,3 +8,8 @@
 
 # A local run's output, when the hub is started by a script.
 /*.log
+
+# The website's dependencies and build output.
+site/node_modules/
+site/build/
+site/.svelte-kit/

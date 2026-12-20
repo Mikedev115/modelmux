@@ -1,0 +1,217 @@
+/* Site shell: a sticky glass header with three separated slots (brand, the
+   section's own nav, the controls) and the footer. */
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+
+.header-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  min-height: 60px;
+  padding-block: 10px;
+}
+
+.brand {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 4px 2px 0;
+  border-radius: 10px;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+.brand:active {
+  transform: scale(0.985);
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--ink);
+}
+
+.brand-mark svg {
+  display: block;
+  width: 30px;
+  height: 30px;
+}
+
+.brand-name {
+  line-height: 1;
+}
+
+.site-nav {
+  justify-self: center;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.site-nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.site-nav a:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.site-nav a[aria-current="page"] {
+  color: var(--ink);
+  background: var(--control);
+}
+
+.site-controls {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+}
+
+.site-github {
+  text-decoration: none;
+}
+
+.lang-switch {
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+}
+
+.theme-toggle {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.theme-toggle svg {
+  display: block;
+  width: 15px;
+  height: 15px;
+}
+
+.site-main {
+  min-height: 60vh;
+}
+
+.site-main:focus {
+  outline: none;
+}
+
+.site-footer {
+  padding-block: 22px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.footer-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.footer-line a {
+  color: var(--ink-2);
+  text-decoration: none;
+}
+
+.footer-line a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.footer-dot {
+  color: var(--line-strong);
+}
+
+.footer-version {
+  font-family: var(--mono);
+  color: var(--ink-2);
+}
+
+@media (max-width: 760px) {
+  .header-inner {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    min-height: 54px;
+    padding-block: 8px;
+  }
+
+  .brand {
+    gap: 7px;
+    font-size: 14px;
+  }
+
+  .brand-mark,
+  .brand-mark svg {
+    width: 26px;
+    height: 26px;
+  }
+
+  /* On a phone the landing menu leaves only the Docs link. */
+  .site-nav {
+    justify-self: start;
+  }
+
+  .site-nav a[href^="#"] {
+    display: none;
+  }
+
+  .site-nav a {
+    min-height: 32px;
+    padding: 0 9px;
+    font-size: 13px;
+  }
+
+  .site-controls {
+    gap: 6px;
+    padding-left: 8px;
+  }
+
+  .site-controls .pill {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .theme-toggle {
+    width: 28px;
+    height: 28px;
+  }
+}

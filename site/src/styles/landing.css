@@ -1,0 +1,401 @@
+/* Landing page sections. Wide screens use three-column grids for the feature
+   and documentation cards; at 760px and below everything stacks to one column. */
+
+.hero {
+  padding-block: clamp(48px, 8vw, 104px) clamp(28px, 5vw, 56px);
+}
+
+.hero-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.hero h1 {
+  max-width: 20ch;
+  margin-top: 20px;
+  text-wrap: balance;
+}
+
+.hero-sub {
+  max-width: 64ch;
+  margin-top: 18px;
+  color: var(--ink-2);
+  font-size: clamp(1rem, 1.4vw, 1.15rem);
+  line-height: 1.65;
+}
+
+.hero-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  margin-top: 26px;
+  padding: 8px 10px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--well);
+  box-shadow: var(--shadow-card);
+}
+
+.hero-cmd-label {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.hero-cmd code {
+  overflow-x: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.section {
+  padding-block: clamp(36px, 6vw, 76px);
+}
+
+.section-head {
+  max-width: 720px;
+  margin-bottom: clamp(20px, 3vw, 34px);
+}
+
+.section-eyebrow {
+  margin-bottom: 10px;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.section-lead {
+  max-width: 62ch;
+  margin-top: 12px;
+  color: var(--ink-2);
+  font-size: 15.5px;
+  line-height: 1.7;
+}
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.feature-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+}
+
+.feature-card h3 {
+  margin-top: 4px;
+}
+
+.feature-card p {
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.68;
+}
+
+.topology {
+  padding: clamp(12px, 2vw, 22px);
+}
+
+.topology-scroll {
+  overflow-x: auto;
+}
+
+.topology-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  color: var(--ink);
+}
+
+.topology-svg .topo-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  fill: var(--ink-2);
+}
+
+.topology-svg .topo-title {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+
+.topology-svg .topo-sub {
+  font-family: var(--sans);
+  font-size: 11px;
+  fill: var(--ink-2);
+}
+
+.topology-svg .topo-mono {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  fill: var(--ink-2);
+}
+
+.topology-svg .topo-hub-title {
+  font-family: var(--sans);
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  fill: var(--ink);
+}
+
+.topology-svg .topo-hub-sub {
+  font-family: var(--mono);
+  font-size: 12px;
+  fill: var(--ink-2);
+}
+
+.topology-svg .topo-cloud-title {
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+
+.topology-svg .topo-box {
+  fill: var(--surface);
+  stroke: var(--line);
+  stroke-width: 1.25;
+}
+
+.topology-svg .topo-box-hub {
+  fill: var(--well);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.topology-svg .topo-box-cloud {
+  fill: var(--well);
+  stroke: var(--line-dash);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 4;
+}
+
+.topology-svg .topo-wire {
+  fill: none;
+  stroke: var(--wire);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+
+.topology-svg .topo-wire-cloud {
+  fill: none;
+  stroke: var(--wire-active);
+  stroke-width: 1.4;
+  stroke-dasharray: 5 5;
+  stroke-linecap: round;
+}
+
+.topology-svg .topo-dot {
+  fill: var(--wire-active);
+}
+
+.quickstart-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 860px;
+}
+
+.quickstart-step {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px 22px;
+}
+
+.quickstart-step-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.quickstart-num {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.quickstart-step p {
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1.68;
+}
+
+.limits .section-head {
+  margin-bottom: 22px;
+}
+
+.limits-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.limits-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn-line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.limits-list h3 {
+  font-size: 14px;
+}
+
+.limits-list p {
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.doc-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.doc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+  color: var(--ink);
+  text-decoration: none;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms var(--ease);
+}
+
+.doc-card:first-child {
+  grid-column: 1 / -1;
+}
+
+.doc-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.doc-card:active {
+  transform: scale(0.99);
+}
+
+.doc-card p {
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.68;
+}
+
+.doc-card-arrow {
+  margin-top: auto;
+  padding-top: 6px;
+  color: var(--ink-2);
+}
+
+.doc-card-arrow svg {
+  display: block;
+}
+
+.landing-footer {
+  padding-block: 8px clamp(28px, 4vw, 48px);
+}
+
+.landing-footer-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.landing-footer-title {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.landing-footer-text {
+  max-width: 68ch;
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+
+@media (max-width: 760px) {
+  .feature-grid,
+  .doc-cards,
+  .limits-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .doc-card:first-child {
+    grid-column: auto;
+  }
+
+  .hero-cmd {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .hero-cmd code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .topology-svg {
+    min-width: 720px;
+  }
+}

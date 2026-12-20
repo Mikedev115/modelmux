@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>404 — modelmux</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b0d;
+      --dot: rgba(255, 255, 255, 0.065);
+      --surface: #141417;
+      --surface-hover: #19191d;
+      --well: #0d0d10;
+      --control: #1e1e23;
+      --ink: #f4f4f5;
+      --ink-2: #a1a1aa;
+      --dim: #71717a;
+      --line: #232329;
+      --line-strong: #34343e;
+      --primary-bg: #f4f4f5;
+      --primary-ink: #0b0b0d;
+      --sans: "IBM Plex Sans Thai Looped", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Thai", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --bg: #f4f5f7;
+        --dot: rgba(15, 23, 42, 0.08);
+        --surface: #ffffff;
+        --surface-hover: #fafafb;
+        --well: #f1f2f5;
+        --control: #eceef2;
+        --ink: #111215;
+        --ink-2: #52525b;
+        --dim: #71717a;
+        --line: #e2e4e9;
+        --line-strong: #c8ccd4;
+        --primary-bg: #141417;
+        --primary-ink: #ffffff;
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background-color: var(--bg);
+      background-image: radial-gradient(var(--dot) 1.15px, transparent 1.15px);
+      background-size: 24px 24px;
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    main { width: 100%; max-width: 560px; }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--ink);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      text-decoration: none;
+    }
+    .brand svg { display: block; width: 30px; height: 30px; }
+    .card {
+      margin-top: 16px;
+      padding: 26px;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--surface);
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+    }
+    .code {
+      margin: 0;
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+    }
+    h1 {
+      margin: 6px 0 0;
+      font-size: clamp(2rem, 8vw, 3rem);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+    }
+    p { margin: 14px 0 0; color: var(--ink-2); }
+    p.th { margin-top: 4px; }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 22px;
+    }
+    nav a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 40px;
+      padding: 0 16px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--control);
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    nav a:hover { background: var(--surface-hover); border-color: var(--line-strong); }
+    nav a.home { background: var(--primary-bg); border-color: var(--primary-bg); color: var(--primary-ink); }
+    :focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <main>
+    <a class="brand" href="/modelmux/">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect x="1" y="1" width="30" height="30" rx="8" fill="#141417" stroke="#34343e" stroke-width="1.5"/>
+        <path d="M8.5 22.5V10.5L16 17.5L23.5 10.5V22.5" fill="none" stroke="#f4f4f5" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="16" cy="22.5" r="1.6" fill="#f4f4f5"/>
+      </svg>
+      <span>modelmux</span>
+    </a>
+    <div class="card">
+      <p class="code">404</p>
+      <h1>Page not found</h1>
+      <p>This page is not here.</p>
+      <p class="th" lang="th">ไม่พบหน้านี้ในเว็บไซต์ modelmux</p>
+      <nav aria-label="modelmux">
+        <a class="home" href="/modelmux/">Home</a>
+        <a class="home" href="/modelmux/th/" lang="th" hreflang="th">หน้าแรก</a>
+        <a href="/modelmux/docs/">Docs</a>
+        <a href="/modelmux/th/docs/" lang="th" hreflang="th">เอกสาร</a>
+      </nav>
+    </div>
+  </main>
+</body>
+</html>
