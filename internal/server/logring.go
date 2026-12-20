@@ -51,6 +51,16 @@ func (l *logRing) add(line string) {
 	}
 }
 
+func (l *logRing) clear() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.lines {
+		l.lines[i] = ""
+	}
+	l.next = 0
+	l.full = false
+}
+
 // tail is at most n lines, oldest first.
 func (l *logRing) tail(n int) []string {
 	l.mu.Lock()
@@ -80,6 +90,23 @@ func (l *logRing) tail(n int) []string {
 // gave that server a ring of its own.
 var liveLogs atomic.Pointer[logRing]
 
+// liveLogLevel controls the process stderr logger level dynamically from Settings.
+var liveLogLevel = new(slog.LevelVar)
+
+// SetLogLevel updates the process logger level immediately without restart.
+func SetLogLevel(level string) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		liveLogLevel.Set(slog.LevelDebug)
+	case "warn", "warning":
+		liveLogLevel.Set(slog.LevelWarn)
+	case "error":
+		liveLogLevel.Set(slog.LevelError)
+	default:
+		liveLogLevel.Set(slog.LevelInfo)
+	}
+}
+
 // CaptureLogs keeps the process's log tail in a bounded ring so /hub/v1/logs
 // can answer with it. The ring is the tee: it feeds the ring and a terminal
 // handler that writes to stderr, which is where the handler it replaces wrote
@@ -100,7 +127,7 @@ func CaptureLogs() {
 // then dies with "all goroutines are asleep - deadlock!", before the hub binds.
 // Info is the level because nothing in the hub sets another.
 func stderrHandler() slog.Handler {
-	return slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})
+	return slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: liveLogLevel})
 }
 
 // logSink turns each record the text handler writes into one ring line. The

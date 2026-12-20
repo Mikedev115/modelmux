@@ -64,7 +64,7 @@ func runRoutesAdd(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "print one JSON object")
 	model := fs.String("model", "", "the model id a client asks for")
 	chain := fs.String("chain", "", "comma list of candidate model ids, in order")
-	on := fs.String("on", "", "comma list of triggers: start_failed, http_error; empty means never")
+	on := fs.String("on", "", "comma list of triggers: start_failed, http_error, empty_response; empty means never")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}

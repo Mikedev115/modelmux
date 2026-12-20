@@ -56,7 +56,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("events: snapshot could not be encoded", "err", err)
 			return true
 		}
-		sum := sha256.Sum256(data)
+		// The uptime is a live clock, not a change: fingerprinting it would
+		// send a frame every tick. The frame itself still carries it.
+		stable := out
+		stable.Machine.UptimeSeconds = 0
+		fingerprintData, err := json.Marshal(stable)
+		if err != nil {
+			slog.Warn("events: snapshot could not be encoded", "err", err)
+			return true
+		}
+		sum := sha256.Sum256(fingerprintData)
 		fingerprint := hex.EncodeToString(sum[:])
 		if fingerprint == last {
 			return true

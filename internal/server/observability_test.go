@@ -113,3 +113,58 @@ func TestLogsEndpoint(t *testing.T) {
 		t.Fatalf("limit=3 = %q, want the last three lines", body)
 	}
 }
+
+func TestMetricsLabelEscaper(t *testing.T) {
+	in := "a\\b\"c\nd"
+	want := `a\\b\"c\nd`
+	if got := labelEscaper.Replace(in); got != want {
+		t.Fatalf("labelEscaper(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestMetricsEmptyHubAndStableOrdering(t *testing.T) {
+	empty := New(nil, "", "test")
+	rec := do(t, empty, http.MethodGet, "/hub/v1/metrics", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics: %d %s", rec.Code, rec.Body)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"# HELP modelmux_requests_total Requests finished, by model and HTTP status.\n",
+		"# TYPE modelmux_requests_total counter\n",
+		"# HELP modelmux_concurrency_inflight Requests holding a concurrency slot, by model.\n",
+		"# TYPE modelmux_concurrency_inflight gauge\n",
+		"# HELP modelmux_concurrency_rejected_total Requests refused by concurrency_limit, by model.\n",
+		"# TYPE modelmux_concurrency_rejected_total counter\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("empty hub metrics missing %q:\n%s", want, body)
+		}
+	}
+
+	s, _ := newTestServer("")
+	s.metrics.request("b", 500)
+	s.metrics.request("b", 200)
+	s.metrics.request("a", 200)
+	s.metrics.reject("z")
+	s.metrics.reject("a")
+	first := do(t, s, http.MethodGet, "/hub/v1/metrics", "", "").Body.String()
+	second := do(t, s, http.MethodGet, "/hub/v1/metrics", "", "").Body.String()
+	if first != second {
+		t.Fatalf("two scrapes differ:\n%s\n---\n%s", first, second)
+	}
+	if strings.Index(first, `model="a"`) > strings.Index(first, `model="b"`) {
+		t.Fatalf("models are not ordered a before b:\n%s", first)
+	}
+	if strings.Index(first, `model="b",status="200"`) > strings.Index(first, `model="b",status="500"`) {
+		t.Fatalf("statuses are not ordered 200 before 500:\n%s", first)
+	}
+
+	weird := "weird\"\\\nx"
+	s.metrics.request(weird, 200)
+	escaped := do(t, s, http.MethodGet, "/hub/v1/metrics", "", "").Body.String()
+	wantLine := `modelmux_requests_total{model="` + labelEscaper.Replace(weird) + `",status="200"} 1`
+	if !strings.Contains(escaped, wantLine) {
+		t.Fatalf("escaped label line %q missing:\n%s", wantLine, escaped)
+	}
+}

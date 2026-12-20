@@ -144,6 +144,8 @@ type chatFailure struct {
 
 func failChat(err error) chatFailure {
 	var full *concurrencyError
+	var mlim *modelLimitError
+	var cool *coolingError
 	switch {
 	case errors.Is(err, backend.ErrNoBudget):
 		return chatFailure{http.StatusServiceUnavailable, "api_error", "insufficient_memory",
@@ -152,6 +154,10 @@ func failChat(err error) chatFailure {
 		return chatFailure{http.StatusBadRequest, "invalid_request_error", "unsupported", err.Error()}
 	case errors.As(err, &full):
 		return chatFailure{http.StatusTooManyRequests, "rate_limit_error", "concurrency_limit", full.Error()}
+	case errors.As(err, &mlim):
+		return chatFailure{http.StatusTooManyRequests, "rate_limit_error", mlim.code, mlim.Error()}
+	case errors.As(err, &cool):
+		return chatFailure{http.StatusServiceUnavailable, "api_error", "backend_cooling", cool.Error()}
 	default:
 		return chatFailure{http.StatusBadGateway, "api_error", "backend_error",
 			"the backend did not answer; see the modelmux log"}

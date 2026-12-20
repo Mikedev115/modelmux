@@ -122,6 +122,22 @@ Defaults are what `Normalize` writes when the field is left out.
 |:--|:--|:--|:--|
 | `bind` | string | `127.0.0.1:11435` | `host:port`; not loopback requires TLS |
 | `token_env` | string | `MODELMUX_TOKEN` | env holding the single token; that token counts as an admin key named `default` |
+| `auth_mode` | string | `""` | `none` (No-Auth, allowed on loopback only) or `api_key` (require API key on all requests); empty = auto |
+| `api_format` | string | `dual` | default client-facing API profile (`dual`, `openai`, or `anthropic`); all configured backends remain pooled in the hub regardless of profile |
+| `enable_openai` | bool | `true` | enable or disable OpenAI-compatible endpoints live |
+| `enable_anthropic` | bool | `true` | enable or disable Anthropic Messages API (`/v1/messages`) live |
+| `cors_origins` | []string | `[]` | allowed CORS origins (`*` or `http(s)` origins), applied live |
+| `gateway.request_timeout` | string | `""` | Go duration capping upstream request execution; empty = uncapped |
+| `gateway.max_retries` | int | `0` | retries (0–10) on transient upstream connection or 5xx failures |
+| `gateway.fallback_policy` | string | `explicit` | `explicit` (routes with `on` only), `local_only` (auto-fallback across local backends), or `fail_fast` (no fallback); requests never leave the machine unless an explicit route declares `on` |
+| `gateway.max_concurrent` | int | `0` | global gateway max concurrent requests across all models (0 = unlimited) |
+| `gateway.token_saver` | string | `lossless` | trims invisible bytes from tool results before a request reaches a backend: `off`, `lossless` (invisible bytes only), or `safe` (adds the tool-output filters); header `X-Modelmux-Token-Saver: off` skips it for one request |
+| `gateway.streaming` | bool | `true` | allow SSE streaming responses on chat and messages endpoints |
+| `logging.level` | string | `info` | live logger level (`error`, `warn`, `info`, `debug`) |
+| `logging.track_usage` | bool | `true` | record per-model and per-key request/token telemetry |
+| `logging.retention_days` | int | `30` | prune stored analytics events older than this many days (0 = keep forever) |
+| `model_limits.<id>` | object | `{}` | live per-model caps (`concurrency`, `rpm`, `tpm`, `daily_tokens`; each non-negative, 0 = uncapped) enforced across every backend kind without restart |
+| `model_settings.<id>` | object | `{}` | live per-model overrides (`enabled`, `aliases`, `max_context`, `temperature` 0–2, `max_tokens`, `priority`) applied across all backends without restart |
 | `tls_cert`, `tls_key` | string | — | both or neither; turns the listener into HTTPS |
 | `allow_plaintext` | bool | `false` | a non-loopback bind without TLS, only behind a tunnel that already encrypts; warns at every start |
 | `ollama[].name` | string | — | required; one name across all kinds |
@@ -173,11 +189,16 @@ Defaults are what `Normalize` writes when the field is left out.
 | `openai[].key_env` | string | `""` | env holding the bearer key; empty means the server accepts requests without one; must match `^[A-Za-z_][A-Za-z0-9_]*$` |
 | `openai[].prefix` | string | `""` | must look like `"desk:"`; unique |
 | `openai[].remote` | bool | `false` | true = another machine; a local-only key cannot reach it |
+| `openai[].models` | []string | `[]` | optional explicit model ID list; when empty, models are auto-discovered from `GET {base_url}/models` |
 | `routes[].model` | string | — | model id a client asks for; unique |
 | `routes[].chain` | []string | — | non-empty; candidate model ids in order |
-| `routes[].on` | []string | `[]` | `start_failed`, `http_error`; empty = never |
+| `routes[].on` | []string | `[]` | `start_failed`, `http_error`, `empty_response`; empty = never |
 | `keys[].name` | string | — | required; unique |
-| `keys[].token_env` | string | — | required; env holding the token |
+| `keys[].token_env` | string | — | env holding the token (required unless `token_hash` is set) |
+| `keys[].token_hash` | string | `""` | 64-char lowercase hex SHA-256 digest of a generated API key (never plaintext) |
+| `keys[].key_prefix` | string | `""` | non-secret display prefix for a generated key (e.g. `mmx_live_a1b2••••c3d4`) |
+| `keys[].created_at` | string | `""` | RFC3339 creation timestamp for a generated key |
+| `keys[].revoked` | bool | `false` | true = key is immediately rejected without deleting its record |
 | `keys[].scope` | []string | `[]` | `local`, `remote`, `admin`, backend names, or `model:<glob>` patterns; empty = local only; a word that is none of those is refused |
 | `keys[].rpm` | int | `0` | chat requests a minute; 0 = no cap |
 | `keys[].daily_requests` | int | `0` | requests a day to backends off this machine; 0 = no cap |
@@ -333,7 +354,7 @@ column.
 | `route: model "x" is not a model id` | see the shape above |
 | `route "x" is configured twice` | one route per model |
 | `route "x": chain is empty` | at least one candidate |
-| `route "x": "timeout" is not a trigger (start_failed, http_error)` | only those two triggers exist |
+| `route "x": "timeout" is not a trigger (start_failed, http_error, empty_response)` | only those three triggers exist |
 | `anthropic "claude": key_env is empty` | name the env var holding the key |
 | `anthropic "claude" has no models` | list the model ids the account serves |
 | `key "laptop": token_env is empty` | name the env var holding the token |

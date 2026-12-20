@@ -3,8 +3,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +32,10 @@ import (
 // test can prove the refusal without allocating 64 MiB.
 var maxRequestBody int64 = 64 << 20
 
-const maxResponseBody = 32 << 20
+// maxResponseBody bounds a non-stream answer; a var so a test can prove the
+// current truncation without allocating 32 MiB (the limit is pending an owner
+// decision).
+var maxResponseBody int64 = 32 << 20
 
 // Server routes requests to the backend that serves the requested model.
 type Server struct {
@@ -41,6 +48,10 @@ type Server struct {
 	// paused is the operator's maintenance switch. It is read by every
 	// model-dispatched request, so it is atomic rather than taken under mu.
 	paused atomic.Bool
+	// globalInflight counts active requests across all models for gateway.max_concurrent.
+	globalInflight atomic.Int64
+	// defaultToken keeps the env-based default token so live key reloads retain it.
+	defaultToken string
 
 	// mu guards backends: a write from the page swaps the list while requests
 	// are still reading it. The slice is replaced, never mutated, so a reader
@@ -57,9 +68,12 @@ type Server struct {
 	reported   map[string]bool
 
 	// gate is the per-model admission every chat and embedding goes through.
-	gate     *gate
-	metrics  *metrics
-	inflight *inflightRegistry
+	gate        *gate
+	cooldown    *cooldownTable
+	modelLimits *modelLimiter
+	metrics     *metrics
+	analytics   *analyticsStore
+	inflight    *inflightRegistry
 
 	// clock reads the time the state snapshot reports. The events stream
 	// decides whether to send by comparing snapshots, so a test holds this
@@ -75,9 +89,11 @@ type Server struct {
 // may reach; empty means local only, which is the safe default on a machine
 // that also holds cloud keys.
 type Key struct {
-	Name  string
-	Token string
-	Scope []string
+	Name      string
+	Token     string
+	TokenHash string
+	Revoked   bool
+	Scope     []string
 	// ModelGlobs are the compiled "model:<glob>" grants of Scope, from
 	// config.ModelGlobs. Empty means this key reaches every model its backend
 	// scope allows, which is what a key did before the grants existed.
@@ -91,6 +107,12 @@ type Key struct {
 	// Admin lets this key change hub.json from the page. It is not a
 	// reach: scope still says which backends the key may send to.
 	Admin bool
+}
+
+// SHA256Hex returns the lowercase hex SHA-256 digest of token.
+func SHA256Hex(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
 // readPerMinute is the ceiling on read routes (state, models) for one key.
@@ -111,19 +133,23 @@ type keyEntry struct {
 // this machine (main refuses to start otherwise).
 func New(backends []backend.Backend, token, version string) *Server {
 	s := &Server{
-		backends: backends,
-		version:  version,
-		started:  time.Now(),
-		reported: map[string]bool{},
-		guard:    newFailureGuard(authFailLimit, authFailWindow),
-		gate:     newGate(),
-		metrics:  newMetrics(),
-		inflight: newInflight(),
-		clock:    time.Now,
+		backends:    backends,
+		version:     version,
+		started:     time.Now(),
+		reported:    map[string]bool{},
+		guard:       newFailureGuard(authFailLimit, authFailWindow),
+		gate:        newGate(),
+		cooldown:    newCooldownTable(),
+		modelLimits: newModelLimiter(),
+		metrics:     newMetrics(),
+		analytics:   newAnalyticsStore(),
+		inflight:    newInflight(),
+		clock:       time.Now,
 	}
 	if token != "" {
 		// The token from token_env is this machine's own, so it may edit the
 		// hub; a named key has to say admin in its scope.
+		s.defaultToken = token
 		s.keys = []keyEntry{{k: Key{Name: "default", Token: token, Admin: true}, read: newLimiter(readPerMinute)}}
 	}
 	return s
@@ -132,9 +158,111 @@ func New(backends []backend.Backend, token, version string) *Server {
 // SetKeys adds named keys beside the single token from New, which keeps
 // working as a key named "default" limited to local backends.
 func (s *Server) SetKeys(keys []Key) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, k := range keys {
 		s.keys = append(s.keys, keyEntry{k: k, limit: newLimiter(k.RPM), read: newLimiter(readPerMinute), day: newDayCount(k.DailyRequests)})
 	}
+}
+
+func (s *Server) keyList() []keyEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keys
+}
+
+// reloadKeys syncs config-managed generated (hashed) keys and revocation flags
+// into s.keys live without restarting. Environment-backed keys are still read
+// only at startup so adding a token_env entry cannot lock out the current session.
+func (s *Server) reloadKeys(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	revokedByName := map[string]bool{}
+	for _, k := range cfg.Keys {
+		revokedByName[k.Name] = k.Revoked
+	}
+
+	s.mu.RLock()
+	var keptStartup []keyEntry
+	for _, e := range s.keys {
+		if e.k.TokenHash == "" {
+			if rev, ok := revokedByName[e.k.Name]; ok {
+				e.k.Revoked = rev
+			}
+			keptStartup = append(keptStartup, e)
+		}
+	}
+	s.mu.RUnlock()
+
+	next := make([]keyEntry, 0, len(keptStartup)+len(cfg.Keys))
+	next = append(next, keptStartup...)
+	for _, k := range cfg.Keys {
+		if k.TokenHash == "" {
+			continue
+		}
+		globs := k.Models()
+		if len(globs) == 0 && len(k.Scope) > 0 {
+			if parsed, err := config.ModelGlobs(k.Scope); err == nil {
+				globs = parsed
+			}
+		}
+		next = append(next, keyEntry{
+			k: Key{
+				Name:          k.Name,
+				TokenHash:     k.TokenHash,
+				Revoked:       k.Revoked,
+				Scope:         append([]string(nil), k.Scope...),
+				ModelGlobs:    globs,
+				RPM:           k.RPM,
+				DailyRequests: k.DailyRequests,
+				Admin:         slices.Contains(k.Scope, "admin"),
+			},
+			limit: newLimiter(k.RPM),
+			read:  newLimiter(readPerMinute),
+			day:   newDayCount(k.DailyRequests),
+		})
+	}
+	s.mu.Lock()
+	s.keys = next
+	s.mu.Unlock()
+}
+
+// applyLiveConfig syncs runtime components (logger level, analytics retention,
+// and generated/revoked API keys) from cfg without requiring a restart.
+func (s *Server) applyLiveConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Logging != nil {
+		SetLogLevel(cfg.Logging.LevelOrDefault())
+		s.analytics.configure(cfg.Logging.TrackUsageEnabled(), cfg.Logging.RetentionDays)
+	} else {
+		SetLogLevel(config.LogLevelInfo)
+		s.analytics.configure(true, 30)
+	}
+}
+
+func (s *Server) configSnap() *config.Config {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return s.cfg
+}
+
+// authRequired reports whether inbound requests must present a valid API key.
+func (s *Server) authRequired() bool {
+	cfg := s.configSnap()
+	if cfg != nil {
+		switch cfg.AuthMode {
+		case config.AuthModeNone:
+			if config.IsLoopback(cfg.Bind) {
+				return false
+			}
+		case config.AuthModeAPIKey:
+			return true
+		}
+	}
+	return len(s.keyList()) > 0
 }
 
 // entryFrom is the key that admitted this request, with its bucket.
@@ -258,7 +386,43 @@ func (s *Server) Handler() http.Handler {
 			panic("server: route " + rt.pattern + " has no known access class")
 		}
 	}
-	return mux
+	return s.corsMiddleware(mux)
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			cfg := s.configSnap()
+			if cfg != nil && len(cfg.CORSOrigins) > 0 {
+				allowed := ""
+				for _, o := range cfg.CORSOrigins {
+					o = strings.TrimSpace(o)
+					if o == "*" {
+						allowed = "*"
+						break
+					}
+					if strings.EqualFold(o, origin) {
+						allowed = origin
+						break
+					}
+				}
+				if allowed != "" {
+					w.Header().Set("Access-Control-Allow-Origin", allowed)
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version")
+					if allowed != "*" {
+						w.Header().Add("Vary", "Origin")
+					}
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +435,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // a caller learns only that it is not admitted.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if len(s.keys) == 0 {
+		if !s.authRequired() {
 			next(w, r)
 			return
 		}
@@ -319,19 +483,36 @@ func retryAfter(d time.Duration) string {
 func bearer(r *http.Request) string {
 	got := r.Header.Get("Authorization")
 	const prefix = "Bearer "
-	if len(got) <= len(prefix) || !strings.EqualFold(got[:len(prefix)], prefix) {
-		return ""
+	if len(got) > len(prefix) && strings.EqualFold(got[:len(prefix)], prefix) {
+		return got[len(prefix):]
 	}
-	return got[len(prefix):]
+	// Anthropic SDK / Claude Code clients pass the key in x-api-key instead of
+	// Authorization: Bearer. Accepting both keeps one key table for every format.
+	if k := strings.TrimSpace(r.Header.Get("x-api-key")); k != "" {
+		return k
+	}
+	return ""
 }
 
 func (s *Server) keyFor(token string) (keyEntry, bool) {
 	if token == "" {
 		return keyEntry{}, false
 	}
-	for _, e := range s.keys {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(e.k.Token)) == 1 {
+	var tokenDigest string
+	for _, e := range s.keyList() {
+		if e.k.Revoked {
+			continue
+		}
+		if e.k.Token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(e.k.Token)) == 1 {
 			return e, true
+		}
+		if e.k.TokenHash != "" {
+			if tokenDigest == "" {
+				tokenDigest = SHA256Hex(token)
+			}
+			if subtle.ConstantTimeCompare([]byte(tokenDigest), []byte(e.k.TokenHash)) == 1 {
+				return e, true
+			}
 		}
 	}
 	return keyEntry{}, false
@@ -386,7 +567,11 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		Object string       `json:"object"`
 		Data   []modelEntry `json:"data"`
 	}{Object: "list", Data: make([]modelEntry, 0, len(list))}
+	cfgSnap := s.configSnap()
 	for _, m := range list {
+		if cfgSnap != nil && cfgSnap.IsModelDisabled(m.ID) {
+			continue
+		}
 		d := declared[strings.TrimPrefix(m.ID, prefixes[m.Backend])]
 		if d.hidden {
 			// Hidden keeps a model out of the list a client picks from, its
@@ -399,8 +584,18 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		// knows, and never has to learn the canonical one. Model order, then
 		// alias order, then selectors, so two listings of an unchanged hub read
 		// the same.
+		seenAlias := map[string]bool{}
 		for _, alias := range d.aliases {
+			seenAlias[alias] = true
 			out.Data = append(out.Data, modelEntry{ID: alias, Object: "model", OwnedBy: m.Backend, Meta: d.meta})
+		}
+		if cfgSnap != nil {
+			for _, alias := range cfgSnap.ModelSettingFor(m.ID).Aliases {
+				if !seenAlias[alias] {
+					seenAlias[alias] = true
+					out.Data = append(out.Data, modelEntry{ID: alias, Object: "model", OwnedBy: m.Backend, Meta: d.meta})
+				}
+			}
 		}
 	}
 	out.Data = append(out.Data, s.selectorEntries(r)...)
@@ -513,7 +708,11 @@ type modelState struct {
 	Capabilities  []string `json:"capabilities,omitempty"`
 	// Meta is what hub.json declares for this model, so the owner's page can
 	// group and label models without a second lookup.
-	Meta map[string]string `json:"meta,omitempty"`
+	Meta       map[string]string    `json:"meta,omitempty"`
+	Limit      *config.ModelLimit   `json:"limit,omitempty"`
+	LimitUsage *modelLimitUsage     `json:"limit_usage,omitempty"`
+	Setting    *config.ModelSetting `json:"setting,omitempty"`
+	Disabled   bool                 `json:"disabled,omitempty"`
 }
 
 // state is the one route Aetox reads to fill in facts it would otherwise ask
@@ -529,6 +728,29 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+// stateBody is the one snapshot shape the state route and the events stream
+// share, named so the stream can copy it and clear the live clock before
+// fingerprinting.
+type stateBody struct {
+	Machine   machineInfo     `json:"machine"`
+	Models    []modelState    `json:"models"`
+	Backends  []backendState  `json:"backends,omitempty"`
+	Routes    []config.Route  `json:"routes,omitempty"`
+	Conflicts []modelConflict `json:"conflicts,omitempty"`
+	// Admin says this caller may edit the hub; the page offers the
+	// forms only to them.
+	Admin bool `json:"admin,omitempty"`
+	// Paused says the models on this machine are not being served right
+	// now; a cloud or node candidate still answers.
+	Paused bool `json:"paused"`
+	// APIFormat is the gateway's active client-facing export profile ("dual",
+	// "openai", or "anthropic"). All backends stay pooled regardless of value.
+	APIFormat       string `json:"api_format,omitempty"`
+	AuthMode        string `json:"auth_mode,omitempty"`
+	EnableOpenAI    bool   `json:"enable_openai"`
+	EnableAnthropic bool   `json:"enable_anthropic"`
+}
+
 // stateSnapshot is the state body itself, so the state route and the events
 // stream answer from one function: a field added here reaches both without a
 // second copy that can drift.
@@ -536,7 +758,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 // The error names the backends that did not answer and is not fatal: their
 // models are missing from the list, and the rest of the snapshot is still the
 // truth about this machine.
-func (s *Server) stateSnapshot(r *http.Request) (any, error) {
+func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 	list, conflicts, errs := s.allModels(r.Context())
 	// The same rule /v1/models applies: this caller is not shown a model its
 	// own key would be refused.
@@ -552,19 +774,30 @@ func (s *Server) stateSnapshot(r *http.Request) (any, error) {
 		}
 		backends = append(backends, bs)
 	}
-	out := struct {
-		Machine   machineInfo     `json:"machine"`
-		Models    []modelState    `json:"models"`
-		Backends  []backendState  `json:"backends,omitempty"`
-		Routes    []config.Route  `json:"routes,omitempty"`
-		Conflicts []modelConflict `json:"conflicts,omitempty"`
-		// Admin says this caller may edit the hub; the page offers the
-		// forms only to them.
-		Admin bool `json:"admin,omitempty"`
-		// Paused says the models on this machine are not being served right
-		// now; a cloud or node candidate still answers.
-		Paused bool `json:"paused"`
-	}{
+	apiFmt := config.APIFormatDual
+	authMode := ""
+	enOpenAI := true
+	enAnthropic := true
+	s.cfgMu.Lock()
+	cfgSnap := s.cfg
+	if cfgSnap != nil {
+		if cfgSnap.APIFormat != "" {
+			apiFmt = cfgSnap.APIFormat
+		}
+		authMode = cfgSnap.AuthMode
+		enOpenAI = cfgSnap.OpenAIEnabled()
+		enAnthropic = cfgSnap.AnthropicEnabled()
+	}
+	s.cfgMu.Unlock()
+	if authMode == "" {
+		if s.authRequired() {
+			authMode = config.AuthModeAPIKey
+		} else {
+			authMode = config.AuthModeNone
+		}
+	}
+
+	out := stateBody{
 		Machine: machineInfo{
 			Hostname:      hostname,
 			OS:            runtime.GOOS,
@@ -572,12 +805,16 @@ func (s *Server) stateSnapshot(r *http.Request) (any, error) {
 			Version:       s.version,
 			UptimeSeconds: int64(s.clock().Sub(s.started).Seconds()),
 		},
-		Models:    make([]modelState, 0, len(list)),
-		Backends:  backends,
-		Routes:    s.routes,
-		Conflicts: conflicts,
-		Admin:     s.isAdmin(r),
-		Paused:    s.paused.Load(),
+		Models:          make([]modelState, 0, len(list)),
+		Backends:        backends,
+		Routes:          s.routes,
+		Conflicts:       conflicts,
+		Admin:           s.isAdmin(r),
+		Paused:          s.paused.Load(),
+		APIFormat:       apiFmt,
+		AuthMode:        authMode,
+		EnableOpenAI:    enOpenAI,
+		EnableAnthropic: enAnthropic,
 	}
 
 	remoteBackend := map[string]bool{}
@@ -598,12 +835,39 @@ func (s *Server) stateSnapshot(r *http.Request) (any, error) {
 		if d, ok := declared[strings.TrimPrefix(m.ID, prefixes[m.Backend])]; ok {
 			ms.Meta = d.meta
 		}
+		if cfgSnap != nil {
+			lim := cfgSnap.ModelLimitFor(m.ID)
+			if lim.Concurrency == 0 {
+				if conc := cfgSnap.LimitFor(m.Backend, m.ID); conc > 0 {
+					lim.Concurrency = conc
+				}
+			}
+			if lim.Concurrency > 0 || lim.RPM > 0 || lim.TPM > 0 || lim.DailyTokens > 0 {
+				limCopy := lim
+				ms.Limit = &limCopy
+				u := s.modelLimits.usage(m.ID)
+				ms.LimitUsage = &u
+			}
+			if setting := cfgSnap.ModelSettingFor(m.ID); !setting.IsEmpty() {
+				sCopy := setting
+				sCopy.Aliases = append([]string(nil), setting.Aliases...)
+				ms.Setting = &sCopy
+				ms.Disabled = !setting.IsEnabled()
+				if setting.MaxContext > 0 {
+					ms.ContextLength = setting.MaxContext
+				}
+			}
+		}
 		out.Models = append(out.Models, ms)
 	}
 	return out, errors.Join(errs...)
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+	if cfg := s.configSnap(); cfg != nil && !cfg.OpenAIEnabled() {
+		writeError(w, http.StatusForbidden, "invalid_request_error", "protocol_disabled", "OpenAI-compatible API endpoint is disabled in gateway settings")
+		return
+	}
 	// From here to the last byte, so the audit line answers "how long did
 	// that take" including a cold model load.
 	started := time.Now()
@@ -633,6 +897,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_model", "model is missing or not a model id")
 		return
 	}
+	if req.Stream {
+		if cfg := s.configSnap(); cfg != nil && cfg.Gateway != nil && !cfg.Gateway.StreamingEnabled() {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "streaming_disabled", "streaming responses are disabled in gateway settings")
+			return
+		}
+	}
 
 	// Routing follows the model a selector or an alias names; the log line,
 	// the metric and every message keep the id the client sent.
@@ -642,10 +912,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		// id would also have to be handed it under that name.
 		body = backend.RenameModel(body, model)
 	}
+	body = s.applyModelDefaults(model, body)
 
-	cands, err := s.chatCandidates(r, model)
+	cands, err := s.chatCandidates(r, model, body)
 	if err != nil {
 		switch {
+		case errors.Is(err, errModelDisabled):
+			writeError(w, http.StatusForbidden, "permission_error", "model_disabled", "model "+req.Model+" is disabled on this gateway")
 		case errors.Is(err, backend.ErrUnknownModel):
 			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+req.Model)
 		case errors.Is(err, errKeyScope):
@@ -684,6 +957,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.Stream {
+		body = ensureIncludeUsage(body)
+	}
 	resp, chosen, skipped, err := s.openChat(r, model, cands, body)
 
 	// Every byte the client reads from here on goes through the signal's
@@ -697,16 +973,33 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// the key by name, never its value, and no prompt text. The status is the
 	// one the client was told, which after an early 200 is the frame's rather
 	// than the one still on the wire.
-	keyName := "open"
-	if e, ok := entryFrom(r.Context()); ok {
-		keyName = e.k.Name
-	}
+	keyName := keyNameFrom(r)
 	servedBy := ""
 	if chosen.b != nil {
 		servedBy = chosen.b.Name()
 	}
+	var usage tokenUsage
 	audit := func(status int) {
+		usage.normalize()
 		s.metrics.request(req.Model, status)
+		if usage.Total > 0 {
+			s.modelLimits.recordTokens(req.Model, usage.Total)
+			if chosen.id != "" && chosen.id != req.Model {
+				s.modelLimits.recordTokens(chosen.id, usage.Total)
+			}
+		}
+		s.analytics.record(usageEvent{
+			Key:      keyName,
+			Model:    req.Model,
+			Backend:  servedBy,
+			Protocol: "openai",
+			Status:   status,
+			MS:       time.Since(started).Milliseconds(),
+			Input:    usage.Input,
+			Output:   usage.Output,
+			Total:    usage.Total,
+			Rejected: status == http.StatusTooManyRequests,
+		})
 		slog.Info("request",
 			"key", keyName,
 			"model", req.Model,
@@ -715,7 +1008,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			"backend", servedBy,
 			"status", status,
 			"ms", time.Since(started).Milliseconds(),
-			"req_bytes", len(body))
+			"req_bytes", len(body),
+			"in_tokens", usage.Input,
+			"out_tokens", usage.Output)
 	}
 
 	if err != nil {
@@ -727,9 +1022,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			audit(f.status)
 			return
 		}
-		if f.status == http.StatusTooManyRequests {
-			s.metrics.request(req.Model, f.status)
-			w.Header().Set("Retry-After", "1")
+		audit(f.status)
+		if f.status == http.StatusTooManyRequests || f.code == "backend_cooling" {
+			w.Header().Set("Retry-After", retryAfterErr(err))
 		}
 		if f.status == http.StatusBadGateway {
 			slog.Warn("chat failed", "model", req.Model, "skipped", skipped, "err", err)
@@ -777,16 +1072,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sig != nil {
-		sig.begin(resp.Body)
+		sniffer := newSSEUsageSniffer(resp.Body)
+		sig.begin(sniffer)
+		usage = sniffer.usage
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
 	if req.Stream {
-		streamThrough(w, resp.Body)
+		sniffer := newSSEUsageSniffer(resp.Body)
+		streamThrough(w, sniffer)
+		usage = sniffer.usage
 		return
 	}
-	s.forward(w, resp.Body)
+	usage = s.forwardUsage(w, resp.Body)
 }
 
 func (s *Server) embeddings(w http.ResponseWriter, r *http.Request) { s.proxyModel(w, r, "embeddings") }
@@ -827,6 +1126,10 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	if model != req.Model {
 		body = backend.RenameModel(body, model)
 	}
+	if cfg := s.configSnap(); cfg != nil && cfg.IsModelDisabled(model) {
+		writeError(w, http.StatusForbidden, "permission_error", "model_disabled", "model "+req.Model+" is disabled on this gateway")
+		return
+	}
 	b, err := s.resolve(r.Context(), model)
 	if err != nil {
 		if errors.Is(err, backend.ErrUnknownModel) {
@@ -862,12 +1165,22 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 		}
 	}
 
+	keyName := "open"
+	if e, ok := entryFrom(r.Context()); ok {
+		keyName = e.k.Name
+	}
+	inflightID := ""
+	audit := func(status int) {
+		s.metrics.request(req.Model, status)
+		slog.Info("request", "key", keyName, "model", req.Model, "kind", kind, "inflight", inflightID, "backend", b.Name(), "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+	}
+
 	// An embedding queued behind a full llama-server is an embedding that
 	// times out, so the same cap covers this route.
 	release, _, admitted := s.admit(b.Name(), model)
 	if !admitted {
-		s.metrics.request(req.Model, http.StatusTooManyRequests)
 		w.Header().Set("Retry-After", "1")
+		audit(http.StatusTooManyRequests)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "concurrency_limit",
 			"model "+req.Model+" is at its concurrency_limit; retry shortly")
 		return
@@ -875,7 +1188,8 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	// Idempotent, so this is a safety net rather than a second release.
 	defer release()
 
-	inflightID, ctx2, done := s.inflight.track(r.Context(), model)
+	id, ctx2, done := s.inflight.track(r.Context(), model)
+	inflightID = id
 	defer done()
 
 	var resp *http.Response
@@ -883,6 +1197,7 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	case "embeddings":
 		emb, ok := b.(backend.Embedder)
 		if !ok {
+			audit(http.StatusNotImplemented)
 			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve embeddings")
 			return
 		}
@@ -890,29 +1205,31 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	default:
 		rank, ok := b.(backend.Ranker)
 		if !ok {
+			audit(http.StatusNotImplemented)
 			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve rerank")
 			return
 		}
 		resp, err = rank.Rerank(ctx2, model, body)
 	}
 	if err != nil {
-		if errors.Is(err, backend.ErrNoBudget) {
+		switch {
+		case errors.Is(err, backend.ErrUnsupported):
+			audit(http.StatusNotImplemented)
+			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve "+kind)
+		case errors.Is(err, backend.ErrNoBudget):
+			audit(http.StatusServiceUnavailable)
 			writeError(w, http.StatusServiceUnavailable, "api_error", "insufficient_memory", "the model does not fit in this backend's memory budget; see the modelmux log")
-			return
+		default:
+			slog.Warn(kind+" failed", "model", req.Model, "backend", b.Name(), "err", err)
+			audit(http.StatusBadGateway)
+			writeError(w, http.StatusBadGateway, "api_error", "backend_error", "the backend did not answer; see the modelmux log")
 		}
-		slog.Warn(kind+" failed", "model", req.Model, "backend", b.Name(), "err", err)
-		writeError(w, http.StatusBadGateway, "api_error", "backend_error", "the backend did not answer; see the modelmux log")
 		return
 	}
 	defer resp.Body.Close()
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 
-	keyName := "open"
-	if e, ok := entryFrom(r.Context()); ok {
-		keyName = e.k.Name
-	}
-	s.metrics.request(req.Model, resp.StatusCode)
-	slog.Info("request", "key", keyName, "model", req.Model, "kind", kind, "inflight", inflightID, "backend", b.Name(), "status", resp.StatusCode, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+	audit(resp.StatusCode)
 
 	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(b.Name()))
 	if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
@@ -937,14 +1254,19 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 // and a rate mixing load with decode is a number nobody can act on. It goes
 // back in when a backend reports its own generation timing.
 func (s *Server) forward(w http.ResponseWriter, body io.Reader) {
+	_ = s.forwardUsage(w, body)
+}
+
+func (s *Server) forwardUsage(w http.ResponseWriter, body io.Reader) tokenUsage {
 	data, err := io.ReadAll(io.LimitReader(body, maxResponseBody))
 	if err != nil {
 		// The status line is already out; the client gets a short body and
 		// the reason goes to the log.
 		slog.Warn("read response failed", "err", err)
-		return
+		return tokenUsage{}
 	}
 	_, _ = w.Write(data)
+	return extractJSONUsage(data)
 }
 
 // streamThrough copies server-sent events as they arrive instead of waiting
@@ -970,10 +1292,74 @@ func streamThrough(w http.ResponseWriter, body io.Reader) {
 
 // Errors chatCandidates reports as decisions rather than transport failures.
 var (
-	errKeyScope   = errors.New("key may not reach the backend that serves this model")
-	errModelScope = errors.New("key may not reach this model")
-	errDailyLimit = errors.New("key has used its daily requests to remote backends")
+	errKeyScope      = errors.New("key may not reach the backend that serves this model")
+	errModelScope    = errors.New("key may not reach this model")
+	errDailyLimit    = errors.New("key has used its daily requests to remote backends")
+	errModelDisabled = errors.New("model is disabled on this gateway")
 )
+
+// applyModelDefaults injects per-model default temperature and max_tokens into
+// an OpenAI-shaped request body when the caller omitted them.
+func (s *Server) applyModelDefaults(model string, body []byte) []byte {
+	cfg := s.configSnap()
+	if cfg == nil {
+		return body
+	}
+	ms := cfg.ModelSettingFor(model)
+	if ms.Temperature == nil && ms.MaxTokens <= 0 {
+		return body
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil || m == nil {
+		return body
+	}
+	changed := false
+	if ms.Temperature != nil {
+		if _, exists := m["temperature"]; !exists {
+			if raw, err := json.Marshal(*ms.Temperature); err == nil {
+				m["temperature"] = raw
+				changed = true
+			}
+		}
+	}
+	if ms.MaxTokens > 0 {
+		if _, exists := m["max_tokens"]; !exists {
+			if _, exists2 := m["max_completion_tokens"]; !exists2 {
+				if raw, err := json.Marshal(ms.MaxTokens); err == nil {
+					m["max_tokens"] = raw
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// acquireGlobalSlot enforces gateway.max_concurrent across all active requests.
+func (s *Server) acquireGlobalSlot() (func(), int, bool) {
+	cfg := s.configSnap()
+	if cfg == nil || cfg.Gateway == nil || cfg.Gateway.MaxConcurrent <= 0 {
+		return func() {}, 0, true
+	}
+	cap := cfg.Gateway.MaxConcurrent
+	for {
+		cur := s.globalInflight.Load()
+		if int(cur) >= cap {
+			return nil, cap, false
+		}
+		if s.globalInflight.CompareAndSwap(cur, cur+1) {
+			var once sync.Once
+			return func() { once.Do(func() { s.globalInflight.Add(-1) }) }, cap, true
+		}
+	}
+}
 
 // target is the id routing and resolution use for the id a client asked for: a
 // selector picks one of its targets, an alias names its model, and any other id
@@ -1046,23 +1432,45 @@ func (s *Server) pickTarget(ctx context.Context, sel config.Selector) string {
 // resolution use the canonical id; the requested id stays the one a log line,
 // a metric and the answer report, because that is what the caller can look up
 // in its own code. An id that is no alias answers itself.
+//
+// A llama.cpp model behind a namespace is known to its backend as
+// prefix+id: the configured id and every alias of it are qualified here, so
+// resolution sees the id the wrapped backend actually serves. An id already
+// qualified, or served by a backend without a prefix, is left alone.
 func (s *Server) alias(id string) string {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	if s.cfg == nil {
 		return id
 	}
-	if canonical, ok := s.cfg.AliasOf(id); ok {
-		return canonical
+	canonical := id
+	if resolved, ok := s.cfg.AliasOf(id); ok {
+		canonical = resolved
 	}
-	return id
+	for i := range s.cfg.LlamaCPP {
+		l := &s.cfg.LlamaCPP[i]
+		if l.Prefix == "" {
+			continue
+		}
+		for j := range l.Models {
+			if l.Models[j].ID == canonical {
+				return l.Prefix + canonical
+			}
+		}
+	}
+	return canonical
 }
 
 // chatCandidates resolves a model and applies the caller's reach before a byte
 // is sent: the key's scope, and the daily ceiling for a request that may leave
 // this machine. The OpenAI route and the Ollama one both come through here, so
-// a key cannot reach more through one shape than the other.
-func (s *Server) chatCandidates(r *http.Request, model string) ([]candidate, error) {
+// a key cannot reach more through one shape than the other. When the body
+// carries an image in its trailing user turn, the chain is narrowed to the
+// candidates whose backend declares vision.
+func (s *Server) chatCandidates(r *http.Request, model string, body []byte) ([]candidate, error) {
+	if cfg := s.configSnap(); cfg != nil && cfg.IsModelDisabled(model) {
+		return nil, errModelDisabled
+	}
 	cands, err := s.chainFor(r.Context(), model)
 	if err != nil {
 		return nil, err
@@ -1110,6 +1518,7 @@ func (s *Server) chatCandidates(r *http.Request, model string) ([]candidate, err
 			return nil, errDailyLimit
 		}
 	}
+	cands = filterByCapability(r.Context(), cands, requiredCapabilities(body))
 	return cands, nil
 }
 
@@ -1137,16 +1546,52 @@ type candidate struct {
 func (s *Server) chainFor(ctx context.Context, model string) ([]candidate, error) {
 	r, ok := s.route(model)
 	if !ok {
-		b, err := s.resolve(ctx, model)
+		id := s.alias(model)
+		cfg := s.configSnap()
+		if cfg != nil && cfg.Gateway != nil && cfg.Gateway.Policy() == config.FallbackLocalOnly {
+			var localCands []candidate
+			var firstRemote *candidate
+			var firstErr error
+			for _, b := range s.backendList() {
+				has, err := b.Has(ctx, id)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("%s: %w", b.Name(), err)
+					}
+					continue
+				}
+				if !has {
+					continue
+				}
+				if !backend.IsRemote(b) {
+					localCands = append(localCands, candidate{id: id, b: b})
+				} else if firstRemote == nil {
+					c := candidate{id: id, b: b}
+					firstRemote = &c
+				}
+			}
+			if len(localCands) > 0 {
+				return localCands, nil
+			}
+			if firstRemote != nil {
+				return []candidate{*firstRemote}, nil
+			}
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, backend.ErrUnknownModel
+		}
+		b, err := s.resolve(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		return []candidate{{id: model, b: b}}, nil
+		return []candidate{{id: id, b: b}}, nil
 	}
 
 	out := make([]candidate, 0, len(r.Chain))
 	var firstErr error
-	for _, id := range r.Chain {
+	for _, candidateID := range r.Chain {
+		id := s.alias(candidateID)
 		b, err := s.resolve(ctx, id)
 		if err != nil {
 			if firstErr == nil {
@@ -1165,17 +1610,81 @@ func (s *Server) chainFor(ctx context.Context, model string) ([]candidate, error
 	return out, nil
 }
 
+// prefixedBody replays the bytes read to classify an upstream failure before
+// the rest of the body, and closes the original body with it.
+type prefixedBody struct {
+	io.Reader
+	io.Closer
+}
+
 // openChat tries the candidates in order and stops at the first that answers.
 // Moving on happens only where the route says it may, and only before a byte
 // has been written: once a backend starts answering, the choice is final,
 // because two models' tokens in one stream are not the answer asked for.
 func (s *Server) openChat(r *http.Request, model string, cands []candidate, payload []byte) (*http.Response, candidate, []string, error) {
+	cfg := s.configSnap()
+	mode := config.TokenSaverLossless
+	if cfg != nil && cfg.Gateway != nil {
+		mode = cfg.Gateway.TokenSaverMode()
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Modelmux-Token-Saver")), "off") {
+		mode = config.TokenSaverOff
+	}
+	payload = applyTokenSaver(mode, payload)
+	var payloadShape struct {
+		Stream bool `json:"stream"`
+	}
+	_ = json.Unmarshal(payload, &payloadShape)
+	streaming := payloadShape.Stream
+	reqTimeout := time.Duration(0)
+	maxRetries := 0
+	fallbackPolicy := config.FallbackExplicit
+	if cfg != nil && cfg.Gateway != nil {
+		reqTimeout = cfg.Gateway.Timeout()
+		maxRetries = cfg.Gateway.MaxRetries
+		fallbackPolicy = cfg.Gateway.Policy()
+	}
+
 	var skipped []string
+	var shortestCooling time.Duration
+	ready := make([]candidate, 0, len(cands))
+	for _, c := range cands {
+		cooling, wait := s.cooldown.cooling(gateKey(c.b.Name(), c.id))
+		if cooling {
+			skipped = append(skipped, fmt.Sprintf("%s: cooling %ds", c.id, coolingRetryAfterSeconds(wait)))
+			if shortestCooling == 0 || wait < shortestCooling {
+				shortestCooling = wait
+			}
+			continue
+		}
+		ready = append(ready, c)
+	}
+	if len(ready) == 0 {
+		return nil, candidate{}, skipped, &coolingError{model: model, retryAfter: shortestCooling}
+	}
+	cands = ready
+
+	releaseGlobal, globalCap, globalOK := s.acquireGlobalSlot()
+	if !globalOK {
+		return nil, cands[0], skipped, &concurrencyError{backend: "gateway", model: model, limit: globalCap}
+	}
+	globalTransferred := false
+	defer func() {
+		if !globalTransferred {
+			releaseGlobal()
+		}
+	}()
+
 	var lastErr error
 	for i, c := range cands {
 		body := payload
 		if c.id != model {
 			body = backend.RenameModel(payload, c.id)
+		}
+		// Enforce live per-model RPM, TPM and daily token limits before
+		// taking a concurrency slot or touching the upstream backend.
+		if mlimErr := s.checkModelLimit(c.id); mlimErr != nil {
+			return nil, c, skipped, mlimErr
 		}
 		// A model already at its cap is refused before the call, not after the
 		// llama-server has queued it. The refusal is not a fallback trigger: a
@@ -1185,28 +1694,118 @@ func (s *Server) openChat(r *http.Request, model string, cands []candidate, payl
 		if !admitted {
 			return nil, c, skipped, &concurrencyError{backend: c.b.Name(), model: c.id, limit: limit}
 		}
-		resp, err := c.b.OpenChat(r.Context(), c.id, body)
+
+		var resp *http.Response
+		var err error
+		var cancelTimeout context.CancelFunc
+		for attempt := 0; attempt <= maxRetries; attempt++ {
+			callCtx := r.Context()
+			if reqTimeout > 0 {
+				callCtx, cancelTimeout = context.WithTimeout(callCtx, reqTimeout)
+			}
+			resp, err = c.b.OpenChat(callCtx, c.id, body)
+			if err == nil && resp.StatusCode == http.StatusOK {
+				break
+			}
+			if errors.Is(err, backend.ErrNoBudget) || errors.Is(err, backend.ErrUnsupported) || r.Context().Err() != nil {
+				if cancelTimeout != nil {
+					cancelTimeout()
+					cancelTimeout = nil
+				}
+				break
+			}
+			retryable := err != nil || (resp != nil && resp.StatusCode >= 500)
+			if attempt < maxRetries && retryable {
+				if resp != nil {
+					_ = resp.Body.Close()
+					resp = nil
+				}
+				if cancelTimeout != nil {
+					cancelTimeout()
+					cancelTimeout = nil
+				}
+				continue
+			}
+			break
+		}
+
 		last := i == len(cands)-1
+		allowFallback := func(trigger string) bool {
+			if last || fallbackPolicy == config.FallbackFailFast {
+				return false
+			}
+			nextCand := cands[i+1]
+			// A request leaves the machine ONLY along an explicit route whose on list includes trigger.
+			if backend.IsRemote(nextCand.b) {
+				return s.routeOn(model, trigger)
+			}
+			if fallbackPolicy == config.FallbackLocalOnly {
+				return true
+			}
+			return s.routeOn(model, trigger)
+		}
+
+		if err == nil && resp != nil {
+			if resp.StatusCode == http.StatusOK {
+				empty := peekEmptyChatResponse(resp, streaming)
+				if empty && allowFallback("empty_response") {
+					skipped = append(skipped, c.id+": empty response")
+					_ = resp.Body.Close()
+					if cancelTimeout != nil {
+						cancelTimeout()
+					}
+					release()
+					lastErr = fmt.Errorf("%s returned an empty response", c.id)
+					continue
+				}
+				if !empty {
+					s.cooldown.clear(gateKey(c.b.Name(), c.id))
+				}
+			} else {
+				prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+				original := resp.Body
+				resp.Body = prefixedBody{Reader: io.MultiReader(bytes.NewReader(prefix), original), Closer: original}
+				class := classifyFailure(resp.StatusCode, string(prefix))
+				if class.cool {
+					s.cooldown.record(gateKey(c.b.Name(), c.id), class)
+				}
+			}
+		}
+
 		if err != nil {
+			if cancelTimeout != nil {
+				cancelTimeout()
+			}
 			release()
 			lastErr = err
 			if errors.Is(err, backend.ErrNoBudget) || errors.Is(err, backend.ErrUnsupported) {
 				return nil, c, skipped, err
 			}
-			if last || !s.routeOn(model, "start_failed") {
+			if !allowFallback("start_failed") {
 				return nil, c, skipped, err
 			}
 			skipped = append(skipped, c.id+": "+err.Error())
 			continue
 		}
-		if resp.StatusCode != http.StatusOK && !last && s.routeOn(model, "http_error") {
+		if resp.StatusCode != http.StatusOK && allowFallback("http_error") {
 			skipped = append(skipped, c.id+": "+resp.Status)
 			_ = resp.Body.Close()
+			if cancelTimeout != nil {
+				cancelTimeout()
+			}
 			release()
 			lastErr = fmt.Errorf("%s answered %s", c.id, resp.Status)
 			continue
 		}
-		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
+		globalTransferred = true
+		combinedRelease := func() {
+			if cancelTimeout != nil {
+				cancelTimeout()
+			}
+			release()
+			releaseGlobal()
+		}
+		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: combinedRelease}
 		return resp, c, skipped, nil
 	}
 	if lastErr == nil {

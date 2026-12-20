@@ -626,3 +626,385 @@ func TestLlamaModelMetadataBounds(t *testing.T) {
 		t.Fatalf("err = %v, want the model id and the key ceiling", err)
 	}
 }
+
+// ValidModelID edge cases around the regexp and the ".." rule. A model id is
+// looked up as a map key and has to arrive as the same string a client asked
+// for, so its shape is pinned at both ends.
+func TestValidModelIDEdges(t *testing.T) {
+	cases := []struct {
+		name string
+		id   string
+		want bool
+	}{
+		{"one character", "a", true},
+		{"128 characters", strings.Repeat("a", 128), true},
+		{"129 characters", strings.Repeat("a", 129), false},
+		{"empty", "", false},
+		{"leading dash", "-a", false},
+		{"leading dot", ".a", false},
+		{"leading colon", ":a", false},
+		{"all allowed tail characters", "a._:/@-", true},
+		{"dot in the middle", "a.b", true},
+		{"thai characters", "คิวเวน", false},
+		{"thai mixed with ascii", "qwen-คิว", false},
+		{"space", "a b", false},
+		{"tab", "a\tb", false},
+		{"newline", "a\nb", false},
+		{"dotdot", "qwen..3", false},
+		{"trailing dotdot", "qwen..", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidModelID(tc.id); got != tc.want {
+				t.Fatalf("ValidModelID(%q) = %v, want %v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
+// ModelGlobs compiles only model: entries; everything else in a scope belongs
+// to another check. String writes the entry back so recompiling the string
+// yields the same matches.
+func TestModelGlobEdges(t *testing.T) {
+	globs, err := ModelGlobs([]string{"local", "model:qwen*", "remote", "model:desk/**"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(globs) != 2 {
+		t.Fatalf("ModelGlobs returned %d globs, want 2", len(globs))
+	}
+	if globs[0].String() != "model:qwen*" || globs[1].String() != "model:desk/**" {
+		t.Fatalf("String() = %q, %q", globs[0].String(), globs[1].String())
+	}
+	if !globs[0].Match("qwen3-14b") || globs[0].Match("desk/qwen3-14b") {
+		t.Errorf("* must not cross /: %v", globs[0])
+	}
+	if !globs[1].Match("desk/a/b") || globs[1].Match("gpu/desk/a") {
+		t.Errorf("** must cross /: %v", globs[1])
+	}
+	if none, err := ModelGlobs([]string{"local", "remote"}); err != nil || len(none) != 0 {
+		t.Fatalf("non-model entries = %v, %v; want no globs and no error", none, err)
+	}
+
+	for _, pattern := range []string{"qwen*", "desk/**", "*", "**"} {
+		gb, err := ModelGlobs([]string{"model:" + pattern})
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := ModelGlobs([]string{gb[0].String()})
+		if err != nil {
+			t.Fatalf("%q round-trip: %v", pattern, err)
+		}
+		for _, id := range []string{"qwen3-14b", "desk/qwen3-14b", "gpu/qwen3-14b"} {
+			if again[0].Match(id) != gb[0].Match(id) {
+				t.Errorf("%q round-trip changed Match(%q)", pattern, id)
+			}
+		}
+	}
+
+	bad := []struct {
+		name, pattern, want string
+	}{
+		{"empty", "", "empty"},
+		{"question mark", "qwen?", "neither a model-id character"},
+		{"128 allowed", strings.Repeat("a", 128), ""},
+		{"129 too long", strings.Repeat("a", 129), "128"},
+		{"dotdot", "a..b", ".."},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ModelGlobs([]string{"model:" + tc.pattern})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("ModelGlobs(%q) = %v, want ok", tc.pattern, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ModelGlobs(%q) err = %v, want %q", tc.pattern, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLimitForEdgeCases(t *testing.T) {
+	two := 2
+	zero := 0
+	c := Config{
+		LlamaCPP: []LlamaCPPSpec{{Name: "gpu", ConcurrencyLimit: 5, Models: []LlamaModel{
+			{ID: "backend-cap"},
+			{ID: "override", ConcurrencyLimit: &two},
+			{ID: "explicit-zero", ConcurrencyLimit: &zero},
+		}}},
+		Ollama: []OllamaSpec{{Name: "local", ConcurrencyLimit: 7}},
+	}
+	cases := []struct {
+		backend, model string
+		want           int
+	}{
+		{"gpu", "backend-cap", 5},
+		{"gpu", "override", 2},
+		{"gpu", "explicit-zero", 0},
+		{"local", "anything", 7},
+		{"unknown", "override", 0},
+	}
+	for _, tc := range cases {
+		if got := c.LimitFor(tc.backend, tc.model); got != tc.want {
+			t.Errorf("LimitFor(%q, %q) = %d, want %d", tc.backend, tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizeIsIdempotentForModelGlobsAndAliases(t *testing.T) {
+	c, err := Load(write(t, `{"ollama":[{"name":"local"}],"keys":[{"name":"phone","token_env":"PHONE_TOKEN","scope":["model:*"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(c.Keys[0].Models()); got != 1 {
+		t.Fatalf("Models() before second Normalize = %d, want 1", got)
+	}
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("second Normalize: %v", err)
+	}
+	if got := len(c.Keys[0].Models()); got != 1 {
+		t.Fatalf("Models() after second Normalize = %d, want 1", got)
+	}
+	if !c.Keys[0].Models()[0].Match("qwen3-14b") {
+		t.Errorf("compiled grant lost its match after Normalize")
+	}
+
+	body := `{"llamacpp":[{"name":"gpu","binary":"b","models":[` +
+		`{"id":"m1","path":"a.gguf","port":18080,"aliases":["old"]}]}]}`
+	ac, err := Load(write(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, ok := ac.AliasOf("old"); !ok || target != "m1" {
+		t.Fatalf("AliasOf(old) = %q, %v", target, ok)
+	}
+	ac.LlamaCPP[0].Models[0].Aliases = []string{"new"}
+	if err := ac.Normalize(); err != nil {
+		t.Fatalf("Normalize after alias change: %v", err)
+	}
+	if _, ok := ac.AliasOf("old"); ok {
+		t.Error("old alias still resolves after aliases changed and Normalize rebuilt aliasOf")
+	}
+	if target, ok := ac.AliasOf("new"); !ok || target != "m1" {
+		t.Errorf("AliasOf(new) = %q, %v; want m1, true", target, ok)
+	}
+}
+
+func TestLlamaModelMetadataBoundsEdges(t *testing.T) {
+	const head = `{"llamacpp":[{"name":"gpu","binary":"b","models":[{"id":"m1","path":"a.gguf","port":18080,"metadata":{`
+	load := func(meta string) (*Config, error) {
+		return Load(write(t, head+meta+`}}]}]}`))
+	}
+
+	var pairs32, pairs33 []string
+	for i := 0; i < maxMetadataKeys; i++ {
+		pairs32 = append(pairs32, fmt.Sprintf(`"k%d":"v"`, i))
+	}
+	pairs33 = append(pairs33, pairs32...)
+	pairs33 = append(pairs33, fmt.Sprintf(`"k%d":"v"`, maxMetadataKeys))
+
+	thai256 := strings.Repeat("ก", maxMetadataLen)
+	thai257 := thai256 + "ก"
+	cases := []struct {
+		name, meta, wantErr string
+	}{
+		{"32 keys", strings.Join(pairs32, ","), ""},
+		{"33 keys", strings.Join(pairs33, ","), "the most is 32"},
+		{"256 thai runes", `"note":"` + thai256 + `"`, ""},
+		{"257 thai runes", `"note":"` + thai257 + `"`, "the most is 256"},
+		{"control character", `"note":"a\u0001b"`, "control character"},
+		{"uppercase key", `"Quant":"Q4_K_M"`, "metadata key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := load(tc.meta)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load = %v, want ok", err)
+				}
+				if tc.name == "32 keys" && len(c.LlamaCPP[0].Models[0].Metadata) != maxMetadataKeys {
+					t.Errorf("metadata len = %d, want %d", len(c.LlamaCPP[0].Models[0].Metadata), maxMetadataKeys)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), `model "m1"`) {
+				t.Fatalf("Load err = %v, want model \"m1\" and %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestIsLoopbackEdgeCases(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:11435", true},
+		{"localhost:11435", true},
+		{"127.0.0.2:11435", true},
+		{"[::1]:11435", true},
+		{":11435", false},
+		{"0.0.0.0:11435", false},
+		{"127.0.0.1", false},
+	}
+	for _, tc := range cases {
+		if got := IsLoopback(tc.addr); got != tc.want {
+			t.Errorf("IsLoopback(%q) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestTokenEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     Config
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{"loopback empty token", Config{Bind: "127.0.0.1:11435", TokenEnv: "MM_TOKEN"}, "", "", false},
+		{"loopback token", Config{Bind: "127.0.0.1:11435", TokenEnv: "MM_TOKEN"}, "s3cret", "s3cret", false},
+		{"non-loopback empty token", Config{Bind: "0.0.0.0:11435", TokenEnv: "MM_TOKEN"}, "", "", true},
+		{"non-loopback token", Config{Bind: "0.0.0.0:11435", TokenEnv: "MM_TOKEN"}, "s3cret", "s3cret", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.cfg.Token(func(string) string { return tc.env })
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "refusing to serve without a token") {
+					t.Fatalf("Token err = %v, want refusal", err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("Token = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWarningsEdgeCases(t *testing.T) {
+	t.Run("multiple models without budget", func(t *testing.T) {
+		c, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"b","models":[{"id":"a","path":"a.gguf","port":18080},{"id":"b","path":"b.gguf","port":18081}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := c.Warnings()
+		if len(w) != 1 || !strings.Contains(w[0], "budget_mb") || !strings.Contains(w[0], "2 models") {
+			t.Fatalf("warnings = %v", w)
+		}
+	})
+	t.Run("allow_plaintext beyond loopback", func(t *testing.T) {
+		c, err := Load(write(t, `{"bind":"0.0.0.0:11435","allow_plaintext":true,"ollama":[{"name":"local"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := c.Warnings()
+		if len(w) != 1 || !strings.Contains(w[0], "plain HTTP") || !strings.Contains(w[0], "clear text") {
+			t.Fatalf("warnings = %v", w)
+		}
+	})
+	t.Run("route with on touching remote prefix", func(t *testing.T) {
+		body := `{"nodes":[{"name":"desk","base_url":"http://10.0.0.2:11435","prefix":"desk:"}],` +
+			`"routes":[{"model":"qwen","chain":["local/qwen","desk:qwen3"],"on":["start_failed"]}]}`
+		c, err := Load(write(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := c.Warnings()
+		if len(w) != 1 || !strings.Contains(w[0], `route "qwen"`) || !strings.Contains(w[0], `"desk:qwen3"`) || !strings.Contains(w[0], "start_failed") {
+			t.Fatalf("warnings = %v", w)
+		}
+	})
+	t.Run("route with empty on does not warn", func(t *testing.T) {
+		body := `{"nodes":[{"name":"desk","base_url":"http://10.0.0.2:11435","prefix":"desk:"}],` +
+			`"routes":[{"model":"qwen","chain":["desk:qwen3"]}]}`
+		c, err := Load(write(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := c.Warnings(); len(w) != 0 {
+			t.Fatalf("warnings = %v, want none", w)
+		}
+	})
+}
+
+func TestNormalizeRefusalsEdgeCases(t *testing.T) {
+	cases := []struct {
+		name, body, want string
+	}{
+		{
+			"duplicate prefix across kinds",
+			`{"ollama":[{"name":"local","prefix":"x:"}],"llamacpp":[{"name":"gpu","binary":"b","prefix":"x:","models":[{"id":"m","path":"a.gguf","port":18080}]}]}`,
+			`prefix "x:" is used by both`,
+		},
+		{
+			"duplicate backend name across kinds",
+			`{"ollama":[{"name":"same"}],"nodes":[{"name":"same","base_url":"http://127.0.0.1:11435"}]}`,
+			`backend name "same" is used by both ollama and node`,
+		},
+		{
+			"tls_cert without tls_key",
+			`{"bind":"0.0.0.0:11435","tls_cert":"c.pem","ollama":[{"name":"local"}]}`,
+			"tls_cert and tls_key must be set together",
+		},
+		{
+			"tls_key without tls_cert",
+			`{"bind":"0.0.0.0:11435","tls_key":"k.pem","ollama":[{"name":"local"}]}`,
+			"tls_cert and tls_key must be set together",
+		},
+		{
+			"non-loopback without TLS",
+			`{"bind":"0.0.0.0:11435","ollama":[{"name":"local"}]}`,
+			"not loopback and no tls_cert/tls_key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	c, err := Load(write(t, `{"bind":"0.0.0.0:11435","allow_plaintext":true,"ollama":[{"name":"local"}]}`))
+	if err != nil {
+		t.Fatalf("allow_plaintext must let a non-loopback bind load: %v", err)
+	}
+	if !c.AllowPlaintext {
+		t.Fatal("allow_plaintext lost")
+	}
+}
+
+func TestNormalizeAPIFormatAndModelLimits(t *testing.T) {
+	c, err := Load(write(t, `{"api_format":"anthropic","model_limits":{"qwen3:32b":{"concurrency":2,"rpm":30,"tpm":120000,"daily_tokens":500000}},"ollama":[{"name":"local"}]}`))
+	if err != nil {
+		t.Fatalf("valid api_format + model_limits failed: %v", err)
+	}
+	if c.APIFormat != APIFormatAnthropic {
+		t.Fatalf("api_format = %q, want anthropic", c.APIFormat)
+	}
+	if got := c.LimitFor("local", "qwen3:32b"); got != 2 {
+		t.Fatalf("LimitFor = %d, want 2 from model_limits", got)
+	}
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"bad api_format", `{"api_format":"grpc","ollama":[{"name":"local"}]}`, "api_format"},
+		{"bad model id", `{"model_limits":{"bad model":{"rpm":1}},"ollama":[{"name":"local"}]}`, "not a model id"},
+		{"negative concurrency", `{"model_limits":{"m1":{"concurrency":-1}},"ollama":[{"name":"local"}]}`, "concurrency"},
+		{"negative rpm", `{"model_limits":{"m1":{"rpm":-1}},"ollama":[{"name":"local"}]}`, "rpm"},
+		{"negative tpm", `{"model_limits":{"m1":{"tpm":-1}},"ollama":[{"name":"local"}]}`, "tpm"},
+		{"negative daily_tokens", `{"model_limits":{"m1":{"daily_tokens":-1}},"ollama":[{"name":"local"}]}`, "daily_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(write(t, tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

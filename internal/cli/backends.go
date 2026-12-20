@@ -185,7 +185,7 @@ func runBackendsRemove(args []string, stdout, stderr io.Writer) int {
 	offline := fs.Bool("offline", false, "write the file even when a hub is answering")
 	rawURL := fs.String("url", "", "hub URL (default: bind from the configuration)")
 	flagToken := fs.String("token", "", "admin bearer token (default: found from the configuration's env names)")
-	kind := fs.String("kind", "", "backend kind (ollama, llamacpp, node, anthropic, google)")
+	kind := fs.String("kind", "", "backend kind (ollama, llamacpp, node, anthropic, google, openai)")
 	name := fs.String("name", "", "backend name")
 	if code, done := parseFlags(fs, args); done {
 		return code

@@ -185,15 +185,31 @@ func TestOllamaGenerateMapsPrompt(t *testing.T) {
 	}
 }
 
-func TestOllamaChatRefusesWhatItCannotCarry(t *testing.T) {
-	s, _ := newTestServer("")
-	rec := do(t, s, http.MethodPost, "/api/chat", "", `{"model":"m1","messages":[{"role":"user","content":"hi","images":["AAAA"]}]}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "image") {
-		t.Fatalf("images: %d %s", rec.Code, rec.Body)
+func TestOllamaChatTranslatesImagesAndTools(t *testing.T) {
+	var lastBody string
+	fb := &fakeBackend{
+		name:   "fake",
+		ids:    map[string]bool{"m1": true},
+		models: []backend.ModelInfo{{ID: "m1", Backend: "fake"}},
+		open: func(_ context.Context, _ string, body []byte) (*http.Response, error) {
+			lastBody = string(body)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)),
+			}, nil
+		},
 	}
-	rec = do(t, s, http.MethodPost, "/api/chat", "", `{"model":"m1","messages":[],"tools":[{"type":"function"}]}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "tool") {
-		t.Fatalf("tools: %d %s", rec.Code, rec.Body)
+	s := New([]backend.Backend{fb}, "", "test")
+	rec := do(t, s, http.MethodPost, "/api/chat", "", `{"model":"m1","stream":false,"messages":[{"role":"user","content":"hi","images":["AAAA"]}],"tools":[{"type":"function","function":{"name":"ping"}}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("images+tools: %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(lastBody, "data:image/jpeg;base64,AAAA") {
+		t.Fatalf("upstream did not receive image_url part: %s", lastBody)
+	}
+	if !strings.Contains(lastBody, `"tools"`) {
+		t.Fatalf("upstream did not receive tools: %s", lastBody)
 	}
 }
 

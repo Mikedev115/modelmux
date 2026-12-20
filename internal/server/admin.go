@@ -11,7 +11,7 @@ import (
 // refuses to start otherwise), so the address is the only credential there
 // is.
 func (s *Server) isAdmin(r *http.Request) bool {
-	if len(s.keys) == 0 {
+	if !s.authRequired() {
 		return isLoopbackRemote(r.RemoteAddr)
 	}
 	k, ok := keyFrom(r.Context())

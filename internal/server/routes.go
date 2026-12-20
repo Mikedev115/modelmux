@@ -54,11 +54,13 @@ func (s *Server) routeTable() []routeEntry {
 		{"GET /hub/v1/running", accessAuth, s.running},
 		{"GET /hub/v1/logs", accessAuth, s.logsHandler},
 		{"GET /hub/v1/metrics", accessAuth, s.metricsHandler},
+		{"GET /hub/v1/analytics", accessAuth, s.analyticsHandler},
 		// The state route, pushed: one frame on connect, then one per change.
 		// Admin, because it is the same body an admin's page reads and a
 		// long-lived stream is a connection an open key could hold forever.
 		{"GET /hub/v1/events", accessAdmin, s.events},
 		{"POST /v1/chat/completions", accessAuth, s.chat},
+		{"POST /v1/messages", accessAuth, s.anthropicMessages},
 		{"POST /v1/embeddings", accessAuth, s.embeddings},
 		{"POST /v1/rerank", accessAuth, s.rerank},
 		// Forwarded untranslated to the backend that serves the model: the
@@ -76,9 +78,32 @@ func (s *Server) routeTable() []routeEntry {
 		{"POST /api/generate", accessAuth, s.ollamaGenerate},
 
 		{"GET /hub/v1/config", accessAdmin, s.configGet},
+		{"GET /hub/v1/config/export", accessAdmin, s.configExport},
+		{"POST /hub/v1/config/import", accessAdmin, s.configImport},
+		{"GET /hub/v1/env-check", accessAdmin, s.envCheck},
 		{"POST /hub/v1/backends", accessAdmin, s.backendSave},
 		{"DELETE /hub/v1/backends/{kind}/{name}", accessAdmin, s.backendDelete},
 		{"POST /hub/v1/backends/test", accessAdmin, s.backendTest},
+		// Listener, key, route and selector writes land in hub.json and are
+		// read at start; their answer says restart_required. Backends stay
+		// live, which is why they keep answering {"ok":true}.
+		{"POST /hub/v1/settings", accessAdmin, s.settingsSave},
+		{"POST /hub/v1/gateway", accessAdmin, s.gatewaySave},
+		{"POST /hub/v1/auth-mode", accessAdmin, s.authModeSave},
+		{"POST /hub/v1/limits", accessAdmin, s.limitSave},
+		{"DELETE /hub/v1/limits/{model}", accessAdmin, s.limitDelete},
+		{"POST /hub/v1/models/{id}/settings", accessAdmin, s.modelSettingSave},
+		{"DELETE /hub/v1/models/{id}/settings", accessAdmin, s.modelSettingDelete},
+		{"POST /hub/v1/keys", accessAdmin, s.keySave},
+		{"POST /hub/v1/keys/generate", accessAdmin, s.keyGenerate},
+		{"POST /hub/v1/keys/{name}/revoke", accessAdmin, s.keyRevoke},
+		{"DELETE /hub/v1/keys/{name}", accessAdmin, s.keyDelete},
+		{"POST /hub/v1/routes", accessAdmin, s.routeSave},
+		{"DELETE /hub/v1/routes/{model}", accessAdmin, s.routeDelete},
+		{"POST /hub/v1/selectors", accessAdmin, s.selectorSave},
+		{"DELETE /hub/v1/selectors/{name}", accessAdmin, s.selectorDelete},
+		{"POST /hub/v1/maintenance/clear-logs", accessAdmin, s.maintenanceClearLogs},
+		{"POST /hub/v1/maintenance/clear-cache", accessAdmin, s.maintenanceClearCache},
 		// The maintenance switch: stop every model on this machine now, and
 		// refuse the local ones until resume. A cloud or node candidate keeps
 		// answering, because a backup was declared to answer.

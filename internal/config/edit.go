@@ -47,13 +47,16 @@ func (c *Config) Entries() []Entry {
 	for _, v := range c.Google {
 		add("google", v)
 	}
+	for _, v := range c.OpenAI {
+		add("openai", v)
+	}
 	return out
 }
 
 // BackendCount is how many backend entries the configuration holds, whatever
 // kind.
 func (c *Config) BackendCount() int {
-	return len(c.Ollama) + len(c.LlamaCPP) + len(c.Nodes) + len(c.Anthropic) + len(c.Google)
+	return len(c.Ollama) + len(c.LlamaCPP) + len(c.Nodes) + len(c.Anthropic) + len(c.Google) + len(c.OpenAI)
 }
 
 // ErrNoSuchKey is a key delete by a name the configuration does not hold.
@@ -128,6 +131,18 @@ func (c *Config) UpsertBackend(kind string, spec json.RawMessage) error {
 			}
 		}
 		c.Google = append(c.Google, v)
+	case "openai":
+		var v OpenAISpec
+		if err := json.Unmarshal(spec, &v); err != nil {
+			return fmt.Errorf("openai: %w", err)
+		}
+		for i := range c.OpenAI {
+			if c.OpenAI[i].Name == v.Name {
+				c.OpenAI[i] = v
+				return nil
+			}
+		}
+		c.OpenAI = append(c.OpenAI, v)
 	default:
 		return fmt.Errorf("%q is not a backend kind", kind)
 	}
@@ -189,8 +204,18 @@ func (c *Config) RemoveBackend(kind, name string) error {
 			out = append(out, v)
 		}
 		c.Google = out
+	case "openai":
+		out := make([]OpenAISpec, 0, len(c.OpenAI))
+		for _, v := range c.OpenAI {
+			if v.Name == name {
+				found = true
+				continue
+			}
+			out = append(out, v)
+		}
+		c.OpenAI = out
 	default:
-		return fmt.Errorf("%q is not a backend kind", kind)
+		return ErrNoSuchBackend
 	}
 	if !found {
 		return ErrNoSuchBackend
@@ -260,4 +285,89 @@ func (c *Config) RemoveRoute(model string) error {
 	}
 	c.Routes = out
 	return nil
+}
+
+// ErrNoSuchSelector is a selector delete by a name the configuration does not
+// hold.
+var ErrNoSuchSelector = errors.New("no selector has that name")
+
+// UpsertSelector writes sel as the selector named name, replacing the entry
+// with the same name. The name is checked by Normalize against the model ids
+// and aliases the file declares, so the whole save path judges it in one
+// place.
+func (c *Config) UpsertSelector(name string, sel Selector) {
+	if c.Selectors == nil {
+		c.Selectors = map[string]Selector{}
+	}
+	c.Selectors[name] = sel
+}
+
+// RemoveSelector drops the selector with this name.
+func (c *Config) RemoveSelector(name string) error {
+	if _, ok := c.Selectors[name]; !ok {
+		return ErrNoSuchSelector
+	}
+	delete(c.Selectors, name)
+	return nil
+}
+
+// ErrNoSuchLimit is a model limit delete for a model that has no declared cap.
+var ErrNoSuchLimit = errors.New("no limit is configured for that model")
+
+// UpsertModelLimit writes lim for model. An all-zero limit removes the entry
+// so hub.json does not keep empty placeholders.
+func (c *Config) UpsertModelLimit(model string, lim ModelLimit) {
+	if lim.Concurrency == 0 && lim.RPM == 0 && lim.TPM == 0 && lim.DailyTokens == 0 {
+		delete(c.ModelLimits, model)
+		return
+	}
+	if c.ModelLimits == nil {
+		c.ModelLimits = map[string]ModelLimit{}
+	}
+	c.ModelLimits[model] = lim
+}
+
+// RemoveModelLimit drops the limit for model.
+func (c *Config) RemoveModelLimit(model string) error {
+	if _, ok := c.ModelLimits[model]; !ok {
+		return ErrNoSuchLimit
+	}
+	delete(c.ModelLimits, model)
+	return nil
+}
+
+// ErrNoSuchModelSetting is a model setting delete for a model with no overrides.
+var ErrNoSuchModelSetting = errors.New("no settings are configured for that model")
+
+// UpsertModelSetting writes ms for model. An all-default setting removes the entry
+// so hub.json stays compact.
+func (c *Config) UpsertModelSetting(model string, ms ModelSetting) {
+	if ms.IsEmpty() {
+		delete(c.ModelSettings, model)
+		return
+	}
+	if c.ModelSettings == nil {
+		c.ModelSettings = map[string]ModelSetting{}
+	}
+	c.ModelSettings[model] = ms
+}
+
+// RemoveModelSetting drops the overrides for model.
+func (c *Config) RemoveModelSetting(model string) error {
+	if _, ok := c.ModelSettings[model]; !ok {
+		return ErrNoSuchModelSetting
+	}
+	delete(c.ModelSettings, model)
+	return nil
+}
+
+// SetKeyRevoked toggles the revoked flag on an existing key by name.
+func (c *Config) SetKeyRevoked(name string, revoked bool) error {
+	for i := range c.Keys {
+		if c.Keys[i].Name == name {
+			c.Keys[i].Revoked = revoked
+			return nil
+		}
+	}
+	return ErrNoSuchKey
 }

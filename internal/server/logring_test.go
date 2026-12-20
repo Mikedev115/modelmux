@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -28,7 +29,9 @@ const captureLogsMarker = "first-line-after-capture-logs"
 // "fatal error: all goroutines are asleep - deadlock!", before the listener
 // bound. Unit tests missed it because they hand the ring a TextHandler(io.Discard)
 // sink. This runs the real thing in a subprocess: it must log one line and exit 0
-// within five seconds.
+// within twenty seconds. A race-instrumented test binary starts slowly on
+// Windows, so the deadline leaves room for startup; a real deadlock still aborts
+// the child immediately with the runtime's deadlock dump.
 func TestCaptureLogsDoesNotDeadlock(t *testing.T) {
 	if os.Getenv(captureLogsChildEnv) == "1" {
 		CaptureLogs()
@@ -45,9 +48,9 @@ func TestCaptureLogsDoesNotDeadlock(t *testing.T) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCaptureLogsDoesNotDeadlock$", "-test.timeout=30s")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCaptureLogsDoesNotDeadlock$", "-test.timeout=60s")
 	cmd.Env = append(os.Environ(), captureLogsChildEnv+"=1")
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -55,7 +58,7 @@ func TestCaptureLogsDoesNotDeadlock(t *testing.T) {
 	err := cmd.Run()
 	switch {
 	case ctx.Err() == context.DeadlineExceeded:
-		t.Fatalf("CaptureLogs then one line did not finish in 5s; the ring still reaches the handler it replaced:\n%s", head(out.String(), 2000))
+		t.Fatalf("CaptureLogs then one line did not finish in 20s; the ring still reaches the handler it replaced:\n%s", head(out.String(), 2000))
 	case err != nil:
 		hint := ""
 		if strings.Contains(out.String(), "all goroutines are asleep - deadlock!") {
@@ -74,4 +77,107 @@ func head(s string, n int) string {
 		return s
 	}
 	return s[:n] + "\n…"
+}
+
+func TestLogsLimitEdges(t *testing.T) {
+	s, _ := newTestServer("")
+	ring := newLogRing(1200)
+	s.logs = ring
+	for i := 0; i < 1200; i++ {
+		ring.add(fmt.Sprintf("line-%04d", i))
+	}
+
+	cases := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"missing uses default", "", defaultLogLimit},
+		{"zero uses default", "?limit=0", defaultLogLimit},
+		{"negative uses default", "?limit=-1", defaultLogLimit},
+		{"non-numeric uses default", "?limit=abc", defaultLogLimit},
+		{"above cap", "?limit=100000", maxLogLimit},
+		{"small limit", "?limit=3", 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := do(t, s, http.MethodGet, "/hub/v1/logs"+c.query, "", "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("logs: %d %s", rec.Code, rec.Body)
+			}
+			body := rec.Body.String()
+			if got := strings.Count(body, "\n"); got != c.want {
+				t.Fatalf("returned %d lines, want %d", got, c.want)
+			}
+			if !strings.Contains(body, "line-1199") {
+				t.Fatalf("tail does not end at the newest line: %q", body)
+			}
+		})
+	}
+
+	rec := do(t, s, http.MethodGet, "/hub/v1/logs", "", "")
+	body := rec.Body.String()
+	if !strings.Contains(body, "line-1000") || strings.Contains(body, "line-0999") {
+		t.Fatalf("default tail is not the last 200 lines: %q", body)
+	}
+}
+
+func TestLogRingZeroAndWrapOrder(t *testing.T) {
+	r := newLogRing(0)
+	r.add("a")
+	r.add("b")
+	if got := r.tail(10); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("newLogRing(0) tail = %q, want [b]", got)
+	}
+	if got := r.tail(0); got != nil {
+		t.Fatalf("tail(0) = %q, want nil", got)
+	}
+
+	r4 := newLogRing(4)
+	for i := 1; i <= 6; i++ {
+		r4.add(fmt.Sprintf("%d", i))
+	}
+	if got := strings.Join(r4.tail(3), ","); got != "4,5,6" {
+		t.Fatalf("wrapped tail(3) = %q, want 4,5,6", got)
+	}
+	if got := strings.Join(r4.tail(4), ","); got != "3,4,5,6" {
+		t.Fatalf("wrapped tail(4) = %q, want 3,4,5,6", got)
+	}
+	if got := strings.Join(r4.tail(10), ","); got != "3,4,5,6" {
+		t.Fatalf("wrapped tail(10) = %q, want 3,4,5,6", got)
+	}
+
+	r5 := newLogRing(5)
+	r5.add("x")
+	r5.add("y")
+	if got := strings.Join(r5.tail(5), ","); got != "x,y" {
+		t.Fatalf("partly filled tail = %q, want x,y", got)
+	}
+}
+
+func TestCaptureLogsTwiceIsIdempotent(t *testing.T) {
+	oldLogger, oldRing := slog.Default(), liveLogs.Load()
+	liveLogs.Store(nil)
+	t.Cleanup(func() {
+		slog.SetDefault(oldLogger)
+		liveLogs.Store(oldRing)
+	})
+
+	CaptureLogs()
+	ring := liveLogs.Load()
+	if ring == nil {
+		t.Fatal("CaptureLogs installed no ring")
+	}
+	logger := slog.Default()
+	CaptureLogs()
+	if liveLogs.Load() != ring {
+		t.Fatal("second CaptureLogs replaced the ring")
+	}
+	if slog.Default() != logger {
+		t.Fatal("second CaptureLogs replaced the logger")
+	}
+	slog.Info("capture-twice-marker")
+	if lines := strings.Join(ring.tail(5), "\n"); !strings.Contains(lines, "capture-twice-marker") {
+		t.Fatalf("the installed ring did not keep a line: %q", lines)
+	}
 }

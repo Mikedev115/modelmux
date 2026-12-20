@@ -152,7 +152,7 @@ id ของโมเดลที่สอง backend ให้บริกา�
 | `openai[].remote` | bool | `false` | true = เครื่องอื่น; คีย์ local เท่านั้นไปถึงไม่ได้ |
 | `routes[].model` | string | — | id ของโมเดลที่ client ขอ; ห้ามซ้ำ |
 | `routes[].chain` | []string | — | ต้องไม่ว่าง; id ของโมเดลของแต่ละ candidate ตามลำดับ |
-| `routes[].on` | []string | `[]` | `start_failed`, `http_error`; ว่าง = ไม่เคย |
+| `routes[].on` | []string | `[]` | `start_failed`, `http_error`, `empty_response`; ว่าง = ไม่เคย |
 | `keys[].name` | string | — | จำเป็น; ห้ามซ้ำ |
 | `keys[].token_env` | string | — | จำเป็น; env ที่เก็บ token |
 | `keys[].scope` | []string | `[]` | `local`, `remote`, `admin`, ชื่อ backend หรือแพตเทิร์น `model:<glob>`; ว่าง = local อย่างเดียว; คำที่ไม่ใช่สิ่งเหล่านี้จะถูกปฏิเสธ |
@@ -234,7 +234,7 @@ id ขาเข้าถูกแปลงก่อนจะมีการส�
 | `route: model "x" is not a model id` | ดูรูปแบบด้านบน |
 | `route "x" is configured twice` | หนึ่งเส้นทางต่อหนึ่งโมเดล |
 | `route "x": chain is empty` | ต้องมี candidate อย่างน้อยหนึ่งตัว |
-| `route "x": "timeout" is not a trigger (start_failed, http_error)` | มีเพียงสอง trigger นั้น |
+| `route "x": "timeout" is not a trigger (start_failed, http_error, empty_response)` | มีเพียงสาม trigger นั้น |
 | `anthropic "claude": key_env is empty` | ระบุชื่อตัวแปร env ที่เก็บคีย์ |
 | `anthropic "claude" has no models` | ระบุ id ของโมเดลที่บัญชีนั้นให้บริการ |
 | `key "laptop": token_env is empty` | ระบุชื่อตัวแปร env ที่เก็บ token |

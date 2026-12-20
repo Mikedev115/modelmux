@@ -15,7 +15,7 @@ import (
 
 // Kinds are the backend entries a configuration may hold, in the order the
 // page lists them.
-var Kinds = []string{"ollama", "llamacpp", "node", "anthropic", "google"}
+var Kinds = []string{"ollama", "llamacpp", "node", "anthropic", "google", "openai"}
 
 // Build turns the configuration into backends. A llama.cpp model whose file is
 // not there is dropped with a warning instead of listed: a phantom entry would
@@ -74,6 +74,24 @@ func Build(cfg *config.Config) ([]backend.Backend, error) {
 		}
 		b := backend.NewGoogle(g.Name, g.BaseURL, key, g.MaxTokens, g.Models)
 		out = append(out, backend.Remote(backend.Prefix(b, g.Prefix)))
+	}
+	for _, o := range cfg.OpenAI {
+		token := ""
+		if o.KeyEnv != "" {
+			token = os.Getenv(o.KeyEnv)
+			if token == "" {
+				slog.Warn("openai key is empty; the server must accept requests without one", "backend", o.Name, "env", o.KeyEnv)
+			}
+		}
+		ep := backend.NewOpenAIEndpoint(o.Name, o.BaseURL, token)
+		if len(o.Models) > 0 {
+			ep.SetModels(o.Models)
+		}
+		b := backend.Prefix(ep, o.Prefix)
+		if o.Remote {
+			b = backend.Remote(b)
+		}
+		out = append(out, b)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no backend is usable: check the model paths in the configuration")
@@ -139,6 +157,12 @@ func BuildOne(kind string, spec json.RawMessage) (backend.Backend, error) {
 			return nil, fmt.Errorf("google: %w", err)
 		}
 		c.Google = []config.GoogleSpec{s}
+	case "openai":
+		var s config.OpenAISpec
+		if err := json.Unmarshal(spec, &s); err != nil {
+			return nil, fmt.Errorf("openai: %w", err)
+		}
+		c.OpenAI = []config.OpenAISpec{s}
 	default:
 		return nil, fmt.Errorf("%q is not a backend kind", kind)
 	}

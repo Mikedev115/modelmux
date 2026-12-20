@@ -102,19 +102,175 @@ const (
 	SelectorWarm = "warm"
 )
 
+// Gateway API export profiles: every provider in the hub stays pooled together
+// regardless of which client-facing format the gateway highlights.
+const (
+	APIFormatDual      = "dual"
+	APIFormatOpenAI    = "openai"
+	APIFormatAnthropic = "anthropic"
+)
+
+// AuthMode controls whether the gateway requires API keys or runs open on loopback.
+const (
+	AuthModeNone   = "none"
+	AuthModeAPIKey = "api_key"
+)
+
+// FallbackPolicy controls how the gateway handles backend failures.
+// Requests never leave the machine unless an explicit route declares a non-empty on list.
+const (
+	FallbackExplicit  = "explicit"
+	FallbackLocalOnly = "local_only"
+	FallbackFailFast  = "fail_fast"
+)
+
+// TokenSaver modes: trim tool results before a backend sees them.
+const (
+	TokenSaverOff      = "off"
+	TokenSaverLossless = "lossless"
+	TokenSaverSafe     = "safe"
+)
+
+// Logging levels supported by the live hub logger.
+const (
+	LogLevelError = "error"
+	LogLevelWarn  = "warn"
+	LogLevelInfo  = "info"
+	LogLevelDebug = "debug"
+)
+
+// sha256HexRe matches a 64-character lowercase hex SHA-256 digest for generated API keys.
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ModelLimit caps traffic to one model id across all providers (local or cloud).
+// Zero on any field leaves that dimension uncapped.
+type ModelLimit struct {
+	Concurrency int `json:"concurrency,omitempty"`
+	RPM         int `json:"rpm,omitempty"`
+	TPM         int `json:"tpm,omitempty"`
+	DailyTokens int `json:"daily_tokens,omitempty"`
+}
+
+// ModelSetting holds live per-model gateway overrides across every backend kind.
+type ModelSetting struct {
+	Enabled     *bool    `json:"enabled,omitempty"`
+	Aliases     []string `json:"aliases,omitempty"`
+	MaxContext  int      `json:"max_context,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	MaxTokens   int      `json:"max_tokens,omitempty"`
+	Priority    int      `json:"priority,omitempty"`
+}
+
+// IsEnabled reports whether the model is active on the gateway (enabled by default).
+func (m ModelSetting) IsEnabled() bool {
+	return m.Enabled == nil || *m.Enabled
+}
+
+// IsEmpty reports whether all fields hold their default/unset values.
+func (m ModelSetting) IsEmpty() bool {
+	return m.IsEnabled() &&
+		len(m.Aliases) == 0 &&
+		m.MaxContext == 0 &&
+		m.Temperature == nil &&
+		m.MaxTokens == 0 &&
+		m.Priority == 0
+}
+
+// GatewayConfig holds live request reliability and transport policies.
+type GatewayConfig struct {
+	RequestTimeout string `json:"request_timeout,omitempty"`
+	MaxRetries     int    `json:"max_retries,omitempty"`
+	FallbackPolicy string `json:"fallback_policy,omitempty"`
+	MaxConcurrent  int    `json:"max_concurrent,omitempty"`
+	Streaming      *bool  `json:"streaming,omitempty"`
+	// TokenSaver trims tool results before a backend sees them; "off",
+	// "lossless" (default when empty), or "safe".
+	TokenSaver string `json:"token_saver,omitempty"`
+}
+
+// Timeout returns the parsed request timeout, or 0 when uncapped.
+func (g *GatewayConfig) Timeout() time.Duration {
+	if g == nil || strings.TrimSpace(g.RequestTimeout) == "" {
+		return 0
+	}
+	d, err := parseDuration(g.RequestTimeout, 0)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// StreamingEnabled reports whether SSE streaming responses are allowed (default true).
+func (g *GatewayConfig) StreamingEnabled() bool {
+	return g == nil || g.Streaming == nil || *g.Streaming
+}
+
+// Policy returns the configured fallback policy, defaulting to explicit routes only.
+func (g *GatewayConfig) Policy() string {
+	if g == nil || g.FallbackPolicy == "" {
+		return FallbackExplicit
+	}
+	return g.FallbackPolicy
+}
+
+// TokenSaverMode returns the configured token saver mode, defaulting to lossless.
+func (g *GatewayConfig) TokenSaverMode() string {
+	if g == nil || g.TokenSaver == "" {
+		return TokenSaverLossless
+	}
+	return g.TokenSaver
+}
+
+// LoggingConfig controls live log verbosity and token usage telemetry.
+type LoggingConfig struct {
+	Level         string `json:"level,omitempty"`
+	TrackUsage    *bool  `json:"track_usage,omitempty"`
+	RetentionDays int    `json:"retention_days,omitempty"`
+}
+
+// LevelOrDefault returns the active log level, defaulting to info.
+func (l *LoggingConfig) LevelOrDefault() string {
+	if l == nil || l.Level == "" {
+		return LogLevelInfo
+	}
+	return l.Level
+}
+
+// TrackUsageEnabled reports whether request/token analytics recording is enabled (default true).
+func (l *LoggingConfig) TrackUsageEnabled() bool {
+	return l == nil || l.TrackUsage == nil || *l.TrackUsage
+}
+
 // Config is the whole hub.json.
 type Config struct {
-	Bind     string         `json:"bind"`
-	TokenEnv string         `json:"token_env"`
-	Ollama   []OllamaSpec   `json:"ollama,omitempty"`
-	LlamaCPP []LlamaCPPSpec `json:"llamacpp,omitempty"`
-	Nodes    []NodeSpec     `json:"nodes,omitempty"`
-	Routes   []Route        `json:"routes,omitempty"`
-	Keys     []KeySpec      `json:"keys,omitempty"`
+	Bind     string `json:"bind"`
+	TokenEnv string `json:"token_env"`
+	// AuthMode selects explicit "none" (loopback only) or "api_key" auth enforcement.
+	AuthMode string `json:"auth_mode,omitempty"`
+	// APIFormat is the gateway's default client-facing protocol profile ("dual",
+	// "openai", or "anthropic"). All configured providers stay pooled in the hub.
+	APIFormat string `json:"api_format,omitempty"`
+	// EnableOpenAI and EnableAnthropic toggle the respective protocol endpoints live.
+	EnableOpenAI    *bool          `json:"enable_openai,omitempty"`
+	EnableAnthropic *bool          `json:"enable_anthropic,omitempty"`
+	CORSOrigins     []string       `json:"cors_origins,omitempty"`
+	Gateway         *GatewayConfig `json:"gateway,omitempty"`
+	Logging         *LoggingConfig `json:"logging,omitempty"`
+	Ollama          []OllamaSpec   `json:"ollama,omitempty"`
+	LlamaCPP        []LlamaCPPSpec `json:"llamacpp,omitempty"`
+	Nodes           []NodeSpec     `json:"nodes,omitempty"`
+	Routes          []Route        `json:"routes,omitempty"`
+	Keys            []KeySpec      `json:"keys,omitempty"`
 	// Selectors are virtual model ids a client may ask for: a name that picks
 	// one of several configured models by a strategy, instead of naming the
 	// model the operator chose for it today.
 	Selectors map[string]Selector `json:"selectors,omitempty"`
+	// ModelLimits are live per-model rate, token and concurrency caps enforced
+	// by the hub across every backend kind (local and cloud).
+	ModelLimits map[string]ModelLimit `json:"model_limits,omitempty"`
+	// ModelSettings are live per-model gateway settings (enable/disable, aliases,
+	// context cap, default temperature/max_tokens, routing priority).
+	ModelSettings map[string]ModelSetting `json:"model_settings,omitempty"`
 
 	// TLSCert and TLSKey turn the listener into HTTPS. A key over plain TCP
 	// on a network is a key anyone on that network can read, so a bind
@@ -125,6 +281,7 @@ type Config struct {
 	AllowPlaintext bool            `json:"allow_plaintext,omitempty"`
 	Anthropic      []AnthropicSpec `json:"anthropic,omitempty"`
 	Google         []GoogleSpec    `json:"google,omitempty"`
+	OpenAI         []OpenAISpec    `json:"openai,omitempty"`
 
 	// aliasOf is every alias in the file pointing at the model id it resolves
 	// to, built by Normalize. A model's own id is not in it: an id already
@@ -156,16 +313,33 @@ type GoogleSpec struct {
 	Models    []string `json:"models"`
 }
 
-// KeySpec is one credential a client may present. The token itself is read
-// from the environment so hub.json stays safe to copy and to paste into a
-// chat; Scope names what it may reach — "local" (anything not marked
-// remote), "remote", or a backend name — and an empty Scope is local only.
-// A "model:<glob>" entry narrows that reach to the model ids it matches; a
-// key with none reaches every model its backend scope allows.
+// OpenAISpec is a server that speaks the OpenAI API and is already running:
+// Magnitude, LM Studio, vLLM, or an OpenAI-compatible cloud endpoint. The hub
+// never starts or unloads it, and reads its models from GET {base_url}/models.
+// BaseURL is the API root including the version, such as
+// "http://127.0.0.1:10100/inference/v1".
+type OpenAISpec struct {
+	Name    string   `json:"name"`
+	BaseURL string   `json:"base_url"`
+	KeyEnv  string   `json:"key_env"`
+	Prefix  string   `json:"prefix"`
+	Remote  bool     `json:"remote"`
+	Models  []string `json:"models,omitempty"`
+}
+
+// KeySpec is one credential a client may present. A key either reads its token
+// from an environment variable (TokenEnv) or stores a SHA-256 digest of a
+// generated key (TokenHash + KeyPrefix), so hub.json never holds a plaintext
+// secret. Scope names what it may reach — "local" (anything not marked remote),
+// "remote", "admin", or a backend name — and an empty Scope is local only.
 type KeySpec struct {
-	Name     string   `json:"name"`
-	TokenEnv string   `json:"token_env"`
-	Scope    []string `json:"scope"`
+	Name      string   `json:"name"`
+	TokenEnv  string   `json:"token_env,omitempty"`
+	TokenHash string   `json:"token_hash,omitempty"`
+	KeyPrefix string   `json:"key_prefix,omitempty"`
+	CreatedAt string   `json:"created_at,omitempty"`
+	Revoked   bool     `json:"revoked,omitempty"`
+	Scope     []string `json:"scope"`
 	// models holds the compiled model: entries of Scope, filled by Normalize:
 	// compiling on every request would put a regexp parse in the path of every
 	// model a client asks for.
@@ -490,11 +664,12 @@ func (s *LlamaCPPSpec) Idle() time.Duration { return s.idle }
 func (s *LlamaCPPSpec) Start() time.Duration { return s.start }
 
 // LimitFor is how many requests may be in flight for one model on one
-// backend: the model's own concurrency_limit wins, then its backend's, and 0
-// means unlimited. It answers for a backend the configuration does not name
-// with 0 as well, so an id that resolves somewhere unexpected is not capped by
-// a number meant for another server.
+// backend: an explicit ModelLimits concurrency cap wins first, then the model's
+// own llama.cpp concurrency_limit, then its backend's, and 0 means unlimited.
 func (c *Config) LimitFor(backend, model string) int {
+	if lim, ok := c.ModelLimits[model]; ok && lim.Concurrency > 0 {
+		return lim.Concurrency
+	}
 	for i := range c.LlamaCPP {
 		l := &c.LlamaCPP[i]
 		if l.Name != backend {
@@ -513,6 +688,54 @@ func (c *Config) LimitFor(backend, model string) int {
 		}
 	}
 	return 0
+}
+
+// ModelLimitFor returns the live per-model cap for model, or a zero ModelLimit
+// when none is declared.
+func (c *Config) ModelLimitFor(model string) ModelLimit {
+	if c == nil || len(c.ModelLimits) == 0 {
+		return ModelLimit{}
+	}
+	return c.ModelLimits[model]
+}
+
+// ModelSettingFor returns the live per-model gateway overrides for model.
+func (c *Config) ModelSettingFor(model string) ModelSetting {
+	if c == nil || len(c.ModelSettings) == 0 {
+		return ModelSetting{}
+	}
+	return c.ModelSettings[model]
+}
+
+// IsModelDisabled reports whether model has been explicitly disabled on the gateway.
+func (c *Config) IsModelDisabled(model string) bool {
+	if c == nil || len(c.ModelSettings) == 0 {
+		return false
+	}
+	ms, ok := c.ModelSettings[model]
+	return ok && !ms.IsEnabled()
+}
+
+// OpenAIEnabled reports whether the OpenAI-compatible endpoints are enabled.
+func (c *Config) OpenAIEnabled() bool {
+	if c == nil {
+		return true
+	}
+	if c.EnableOpenAI != nil {
+		return *c.EnableOpenAI
+	}
+	return true
+}
+
+// AnthropicEnabled reports whether the Anthropic Messages API endpoint is enabled.
+func (c *Config) AnthropicEnabled() bool {
+	if c == nil {
+		return true
+	}
+	if c.EnableAnthropic != nil {
+		return *c.EnableAnthropic
+	}
+	return true
 }
 
 // Load reads path, applies defaults and refuses a configuration that cannot
@@ -554,6 +777,85 @@ func (c *Config) Normalize() error {
 	}
 	if c.TokenEnv == "" {
 		c.TokenEnv = DefaultTokenEnv
+	}
+	switch c.APIFormat {
+	case "", APIFormatDual, APIFormatOpenAI, APIFormatAnthropic:
+	default:
+		return fmt.Errorf("api_format %q must be dual, openai, or anthropic", c.APIFormat)
+	}
+	switch c.AuthMode {
+	case "", AuthModeNone, AuthModeAPIKey:
+	default:
+		return fmt.Errorf("auth_mode %q must be none or api_key", c.AuthMode)
+	}
+	if c.AuthMode == AuthModeNone && !IsLoopback(c.Bind) {
+		return fmt.Errorf("auth_mode \"none\" is only allowed on a loopback bind, not %q", c.Bind)
+	}
+	for _, origin := range c.CORSOrigins {
+		o := strings.TrimSpace(origin)
+		if o == "" {
+			return fmt.Errorf("cors_origins contains an empty entry")
+		}
+		if o != "*" {
+			u, err := url.Parse(o)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("cors_origins %q must be * or an http(s) origin", origin)
+			}
+		}
+	}
+	if c.Gateway != nil {
+		if c.Gateway.RequestTimeout != "" {
+			d, err := parseDuration(c.Gateway.RequestTimeout, 0)
+			if err != nil {
+				return fmt.Errorf("gateway.request_timeout: %w", err)
+			}
+			if d < 0 {
+				return fmt.Errorf("gateway.request_timeout must not be negative")
+			}
+		}
+		if c.Gateway.MaxRetries < 0 || c.Gateway.MaxRetries > 10 {
+			return fmt.Errorf("gateway.max_retries must be between 0 and 10")
+		}
+		switch c.Gateway.FallbackPolicy {
+		case "", FallbackExplicit, FallbackLocalOnly, FallbackFailFast:
+		default:
+			return fmt.Errorf("gateway.fallback_policy %q must be explicit, local_only, or fail_fast", c.Gateway.FallbackPolicy)
+		}
+		switch c.Gateway.TokenSaver {
+		case "", TokenSaverOff, TokenSaverLossless, TokenSaverSafe:
+		default:
+			return fmt.Errorf("gateway.token_saver %q must be off, lossless, or safe", c.Gateway.TokenSaver)
+		}
+		if c.Gateway.MaxConcurrent < 0 {
+			return fmt.Errorf("gateway.max_concurrent must not be negative")
+		}
+	}
+	if c.Logging != nil {
+		switch c.Logging.Level {
+		case "", LogLevelError, LogLevelWarn, LogLevelInfo, LogLevelDebug:
+		default:
+			return fmt.Errorf("logging.level %q must be error, warn, info, or debug", c.Logging.Level)
+		}
+		if c.Logging.RetentionDays < 0 {
+			return fmt.Errorf("logging.retention_days must not be negative")
+		}
+	}
+	for model, lim := range c.ModelLimits {
+		if !ValidModelID(model) {
+			return fmt.Errorf("model_limits %q: not a model id", model)
+		}
+		if lim.Concurrency < 0 {
+			return fmt.Errorf("model_limits %q: concurrency must not be negative", model)
+		}
+		if lim.RPM < 0 {
+			return fmt.Errorf("model_limits %q: rpm must not be negative", model)
+		}
+		if lim.TPM < 0 {
+			return fmt.Errorf("model_limits %q: tpm must not be negative", model)
+		}
+		if lim.DailyTokens < 0 {
+			return fmt.Errorf("model_limits %q: daily_tokens must not be negative", model)
+		}
 	}
 
 	kinds := map[string]string{}
@@ -800,6 +1102,42 @@ func (c *Config) Normalize() error {
 			}
 		}
 	}
+	// Validate per-model gateway settings (aliases, context, default params, priority)
+	// and merge their aliases into aliasOf so any backend's model can carry gateway aliases.
+	settingModels := make([]string, 0, len(c.ModelSettings))
+	for model := range c.ModelSettings {
+		settingModels = append(settingModels, model)
+	}
+	sort.Strings(settingModels)
+	for _, model := range settingModels {
+		ms := c.ModelSettings[model]
+		if !ValidModelID(model) {
+			return fmt.Errorf("model_settings %q: not a model id", model)
+		}
+		if ms.MaxContext < 0 {
+			return fmt.Errorf("model_settings %q: max_context must not be negative", model)
+		}
+		if ms.Temperature != nil && (*ms.Temperature < 0 || *ms.Temperature > 2) {
+			return fmt.Errorf("model_settings %q: temperature must be between 0 and 2", model)
+		}
+		if ms.MaxTokens < 0 {
+			return fmt.Errorf("model_settings %q: max_tokens must not be negative", model)
+		}
+		for _, a := range ms.Aliases {
+			if !ValidModelID(a) {
+				return fmt.Errorf("model_settings %q: alias %q is not a model id", model, a)
+			}
+			if a == model {
+				return fmt.Errorf("model_settings %q: alias %q is the model's own id", model, a)
+			}
+			if prev, ok := aliasOwner[a]; ok {
+				return fmt.Errorf("model_settings %q: alias %q is already an alias of %q", model, a, prev)
+			}
+			aliasOwner[a] = model
+			aliasOf[a] = model
+			aliases = append(aliases, aliasRef{model: model, alias: a})
+		}
+	}
 	for _, a := range aliases {
 		if _, ok := ids[a.alias]; ok {
 			return fmt.Errorf("model %q: alias %q is another model's id", a.model, a.alias)
@@ -880,8 +1218,8 @@ func (c *Config) Normalize() error {
 			}
 		}
 		for _, on := range r.On {
-			if on != "start_failed" && on != "http_error" {
-				return fmt.Errorf("route %q: %q is not a trigger (start_failed, http_error)", r.Model, on)
+			if on != "start_failed" && on != "http_error" && on != "empty_response" {
+				return fmt.Errorf("route %q: %q is not a trigger (start_failed, http_error, empty_response)", r.Model, on)
 			}
 		}
 	}
@@ -910,6 +1248,36 @@ func (c *Config) Normalize() error {
 			return err
 		}
 	}
+	for i := range c.OpenAI {
+		o := &c.OpenAI[i]
+		if err := takeName(o.Name, "openai"); err != nil {
+			return err
+		}
+		if err := takePrefix("openai", o.Name, o.Prefix); err != nil {
+			return err
+		}
+		if o.BaseURL == "" {
+			return fmt.Errorf("openai %q: base_url is empty", o.Name)
+		}
+		o.BaseURL = strings.TrimRight(o.BaseURL, "/")
+		u, err := url.Parse(o.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("openai %q: base_url %q is not an http(s) URL", o.Name, o.BaseURL)
+		}
+		if o.KeyEnv != "" && !envKeyRe.MatchString(o.KeyEnv) {
+			return fmt.Errorf("openai %q: key_env %q must match %s", o.Name, o.KeyEnv, envKeyRe)
+		}
+		seenOpenAIModel := map[string]bool{}
+		for _, m := range o.Models {
+			if !ValidModelID(m) {
+				return fmt.Errorf("openai %q: model %q is not a model id", o.Name, m)
+			}
+			if seenOpenAIModel[m] {
+				return fmt.Errorf("openai %q: model %q is listed twice", o.Name, m)
+			}
+			seenOpenAIModel[m] = true
+		}
+	}
 
 	seenKey := map[string]bool{}
 	for i := range c.Keys {
@@ -921,8 +1289,11 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("key %q is configured twice", k.Name)
 		}
 		seenKey[k.Name] = true
-		if k.TokenEnv == "" {
+		if k.TokenEnv == "" && k.TokenHash == "" {
 			return fmt.Errorf("key %q: token_env is empty", k.Name)
+		}
+		if k.TokenHash != "" && !sha256HexRe.MatchString(k.TokenHash) {
+			return fmt.Errorf("key %q: token_hash must be a 64-character lowercase hex SHA-256 digest", k.Name)
 		}
 		for _, s := range k.Scope {
 			if strings.TrimSpace(s) == "" {
@@ -1013,6 +1384,11 @@ func (c *Config) Warnings() []string {
 	// startup instead of finding it on an invoice.
 	var remotePrefixes []string
 	for _, o := range c.Ollama {
+		if o.Remote && o.Prefix != "" {
+			remotePrefixes = append(remotePrefixes, o.Prefix)
+		}
+	}
+	for _, o := range c.OpenAI {
 		if o.Remote && o.Prefix != "" {
 			remotePrefixes = append(remotePrefixes, o.Prefix)
 		}

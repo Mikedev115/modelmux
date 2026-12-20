@@ -122,3 +122,20 @@ func (s *Server) limitFor(backendName, model string) int {
 	}
 	return s.cfg.LimitFor(backendName, model)
 }
+
+// checkModelLimit enforces live per-model RPM, TPM and daily token limits read
+// from the current configuration.
+func (s *Server) checkModelLimit(model string) *modelLimitError {
+	s.cfgMu.Lock()
+	cfg := s.cfg
+	s.cfgMu.Unlock()
+	if cfg == nil {
+		return nil
+	}
+	lim := cfg.ModelLimitFor(model)
+	if err := s.modelLimits.check(model, lim); err != nil {
+		s.metrics.reject(model)
+		return err
+	}
+	return nil
+}

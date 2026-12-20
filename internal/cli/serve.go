@@ -104,13 +104,18 @@ func serve(configPath, addr string) error {
 	// compiling them per request would parse a pattern on every call.
 	keys := make([]server.Key, 0, len(cfg.Keys))
 	for _, k := range cfg.Keys {
-		tok := os.Getenv(k.TokenEnv)
-		if tok == "" {
-			return fmt.Errorf("key %q: %s is empty", k.Name, k.TokenEnv)
+		var tok string
+		if k.TokenEnv != "" {
+			tok = os.Getenv(k.TokenEnv)
+			if tok == "" && k.TokenHash == "" {
+				return fmt.Errorf("key %q: %s is empty", k.Name, k.TokenEnv)
+			}
 		}
 		keys = append(keys, server.Key{
 			Name:          k.Name,
 			Token:         tok,
+			TokenHash:     k.TokenHash,
+			Revoked:       k.Revoked,
 			Scope:         k.Scope,
 			ModelGlobs:    k.Models(),
 			RPM:           k.RPM,

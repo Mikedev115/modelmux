@@ -15,12 +15,33 @@ func Prefix(b Backend, prefix string) Backend {
 	if prefix == "" {
 		return b
 	}
-	return &prefixed{Backend: b, prefix: prefix}
+	p := &prefixed{Backend: b, prefix: prefix}
+	// Readiness is exposed only when the inner backend can answer it: a
+	// wrapper that always said "not ready" would make every streaming request
+	// to a backend that loads lazily look like a cold start.
+	if r, ok := b.(Readiness); ok {
+		return &prefixedReady{prefixed: p, ready: r}
+	}
+	return p
 }
 
 type prefixed struct {
 	Backend
 	prefix string
+}
+
+// prefixedReady adds Readiness to prefixed only for an inner that has it.
+type prefixedReady struct {
+	*prefixed
+	ready Readiness
+}
+
+func (p *prefixedReady) Ready(id string) bool {
+	raw, ok := p.strip(id)
+	if !ok {
+		return false
+	}
+	return p.ready.Ready(raw)
 }
 
 func (p *prefixed) Models(ctx context.Context) ([]ModelInfo, error) {
@@ -103,6 +124,30 @@ func (p *prefixed) Unload(id string) error {
 		return ErrUnknownModel
 	}
 	return inner.Unload(raw)
+}
+
+func (p *prefixed) Embed(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	inner, ok := p.Backend.(Embedder)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	raw, ok := p.strip(id)
+	if !ok {
+		return nil, ErrUnknownModel
+	}
+	return inner.Embed(ctx, raw, RenameModel(body, raw))
+}
+
+func (p *prefixed) Rerank(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	inner, ok := p.Backend.(Ranker)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	raw, ok := p.strip(id)
+	if !ok {
+		return nil, ErrUnknownModel
+	}
+	return inner.Rerank(ctx, raw, RenameModel(body, raw))
 }
 
 func (p *prefixed) strip(id string) (string, bool) {

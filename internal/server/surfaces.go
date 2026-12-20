@@ -22,6 +22,10 @@ import (
 // speak, and a translated guess would answer a different question than the one
 // asked.
 func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
+	if cfg := s.configSnap(); cfg != nil && !cfg.OpenAIEnabled() {
+		writeError(w, http.StatusForbidden, "invalid_request_error", "protocol_disabled", "OpenAI-compatible API endpoint is disabled in gateway settings")
+		return
+	}
 	started := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	body, err := io.ReadAll(r.Body)
@@ -52,7 +56,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	if model != req.Model {
 		body = backend.RenameModel(body, model)
 	}
-	cands, err := s.chatCandidates(r, model)
+	cands, err := s.chatCandidates(r, model, body)
 	if err != nil {
 		s.candidatesError(w, r, req.Model, started, err)
 		return
@@ -61,18 +65,28 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	// The first candidate answers. A chain's second model is a different
 	// model's answer, and nothing here can check that it says the same thing.
 	chosen := cands[0]
+	keyName := "open"
+	if e, ok := entryFrom(r.Context()); ok {
+		keyName = e.k.Name
+	}
+	inflightID := ""
+	audit := func(status int) {
+		s.metrics.request(req.Model, status)
+		slog.Info("request", "key", keyName, "model", req.Model, "inflight", inflightID, "served_as", chosen.id, "backend", chosen.b.Name(), "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+	}
 	poster, ok := chosen.b.(backend.PathPoster)
 	if !ok {
 		// A provider this hub speaks for in its own shape cannot carry this
 		// one, and inventing a translation is how a client gets an answer to a
 		// question it did not ask.
+		audit(http.StatusNotImplemented)
 		writeError(w, http.StatusNotImplemented, "api_error", "not_supported", chosen.b.Name()+" does not forward /v1/responses")
 		return
 	}
 	release, _, admitted := s.admit(chosen.b.Name(), chosen.id)
 	if !admitted {
-		s.metrics.request(req.Model, http.StatusTooManyRequests)
 		w.Header().Set("Retry-After", "1")
+		audit(http.StatusTooManyRequests)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "concurrency_limit", "model "+req.Model+" is at its concurrency_limit; retry shortly")
 		return
 	}
@@ -83,17 +97,21 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	if chosen.id != model {
 		payload = backend.RenameModel(body, chosen.id)
 	}
-	inflightID, ctx2, done := s.inflight.track(r.Context(), chosen.id)
+	id, ctx2, done := s.inflight.track(r.Context(), chosen.id)
+	inflightID = id
 	defer done()
 	resp, err := poster.PostPath(ctx2, chosen.id, "/v1/responses", payload)
 	if err != nil {
 		switch {
 		case errors.Is(err, backend.ErrUnsupported):
+			audit(http.StatusNotImplemented)
 			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", chosen.b.Name()+" does not forward /v1/responses")
 		case errors.Is(err, backend.ErrUnknownModel):
+			audit(http.StatusNotFound)
 			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+req.Model)
 		default:
 			slog.Warn("responses failed", "model", req.Model, "backend", chosen.b.Name(), "err", err)
+			audit(http.StatusBadGateway)
 			writeError(w, http.StatusBadGateway, "api_error", "backend_error", "the backend did not answer; see the modelmux log")
 		}
 		return
@@ -101,12 +119,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 
-	keyName := "open"
-	if e, ok := entryFrom(r.Context()); ok {
-		keyName = e.k.Name
-	}
-	s.metrics.request(req.Model, resp.StatusCode)
-	slog.Info("request", "key", keyName, "model", req.Model, "inflight", inflightID, "served_as", chosen.id, "backend", chosen.b.Name(), "status", resp.StatusCode, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+	audit(resp.StatusCode)
 
 	ct := sanitizeHeader(resp.Header.Get("Content-Type"))
 	if ct == "" {
@@ -130,6 +143,8 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 // route gives, so a client meets the same refusal whichever /v1 route it used.
 func (s *Server) candidatesError(w http.ResponseWriter, r *http.Request, requested string, started time.Time, err error) {
 	switch {
+	case errors.Is(err, errModelDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "model_disabled", "model "+requested+" is disabled on this gateway")
 	case errors.Is(err, backend.ErrUnknownModel):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+requested)
 	case errors.Is(err, errKeyScope):

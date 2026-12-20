@@ -27,10 +27,12 @@ import (
 type ollamaChatBody struct {
 	Model    string `json:"model"`
 	Messages []struct {
-		Role      string            `json:"role"`
-		Content   string            `json:"content"`
-		Images    []string          `json:"images"`
-		ToolCalls []json.RawMessage `json:"tool_calls"`
+		Role       string            `json:"role"`
+		Content    string            `json:"content"`
+		Images     []string          `json:"images"`
+		ToolCalls  []json.RawMessage `json:"tool_calls"`
+		ToolCallID string            `json:"tool_call_id"`
+		ToolName   string            `json:"tool_name"`
 	} `json:"messages"`
 	Prompt  string          `json:"prompt"`
 	System  string          `json:"system"`
@@ -152,21 +154,6 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		writeOllamaError(w, http.StatusBadRequest, "model is missing or not a model id")
 		return
 	}
-	for _, m := range req.Messages {
-		if len(m.Images) > 0 {
-			writeOllamaError(w, http.StatusBadRequest, "image parts are not translated yet")
-			return
-		}
-		if len(m.ToolCalls) > 0 {
-			writeOllamaError(w, http.StatusBadRequest, "tool calls in a message are not translated yet")
-			return
-		}
-	}
-	if len(req.Tools) > 0 && strings.TrimSpace(string(req.Tools)) != "null" && strings.TrimSpace(string(req.Tools)) != "[]" {
-		writeOllamaError(w, http.StatusBadRequest, "tool definitions are not translated yet")
-		return
-	}
-
 	// Routing follows the model a selector or an alias names. The answer and the
 	// log line keep the id the client sent: it is the one its own user is
 	// looking at.
@@ -184,15 +171,62 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		messages = append(messages, map[string]any{"role": "user", "content": req.Prompt})
 	} else {
 		for _, m := range req.Messages {
-			messages = append(messages, map[string]any{"role": m.Role, "content": m.Content})
+			msg := map[string]any{"role": m.Role}
+			if len(m.Images) > 0 {
+				parts := make([]map[string]any, 0, len(m.Images)+1)
+				if m.Content != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+				}
+				for _, img := range m.Images {
+					url := img
+					if !strings.HasPrefix(url, "data:") && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+						url = "data:image/jpeg;base64," + img
+					}
+					parts = append(parts, map[string]any{
+						"type":      "image_url",
+						"image_url": map[string]any{"url": url},
+					})
+				}
+				msg["content"] = parts
+			} else {
+				msg["content"] = m.Content
+			}
+			if len(m.ToolCalls) > 0 {
+				var calls []any
+				for _, tc := range m.ToolCalls {
+					var v any
+					if err := json.Unmarshal(tc, &v); err == nil {
+						calls = append(calls, v)
+					}
+				}
+				if len(calls) > 0 {
+					msg["tool_calls"] = calls
+				}
+			}
+			if m.ToolCallID != "" {
+				msg["tool_call_id"] = m.ToolCallID
+			}
+			if m.ToolName != "" {
+				msg["name"] = m.ToolName
+			}
+			messages = append(messages, msg)
 		}
 	}
 	payload := map[string]any{"model": model, "messages": messages, "stream": stream}
+	if len(req.Tools) > 0 && strings.TrimSpace(string(req.Tools)) != "null" && strings.TrimSpace(string(req.Tools)) != "[]" {
+		var tools any
+		if err := json.Unmarshal(req.Tools, &tools); err == nil {
+			payload["tools"] = tools
+		}
+	}
 	for k, v := range ollamaOptions(req.Options) {
 		payload[k] = v
 	}
 	if rf := ollamaFormat(req.Format); rf != nil {
 		payload["response_format"] = rf
+	}
+	if stream {
+		payload["stream_options"] = map[string]any{"include_usage": true}
 	}
 	sent, err := json.Marshal(payload)
 	if err != nil {
@@ -200,7 +234,7 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		return
 	}
 
-	cands, err := s.chatCandidates(r, model)
+	cands, err := s.chatCandidates(r, model, sent)
 	if err != nil {
 		switch {
 		case errors.Is(err, backend.ErrUnknownModel):
@@ -220,29 +254,74 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		return
 	}
 
+	inflightID, ctx2, done := s.inflight.track(r.Context(), cands[0].id)
+	defer done()
+	r = r.WithContext(ctx2)
+
 	resp, chosen, skipped, err := s.openChat(r, model, cands, sent)
+	keyName := keyNameFrom(r)
+	servedBy := ""
+	if chosen.b != nil {
+		servedBy = chosen.b.Name()
+	}
+	var usage tokenUsage
+	audit := func(status int) {
+		usage.normalize()
+		s.metrics.request(req.Model, status)
+		if usage.Total > 0 {
+			s.modelLimits.recordTokens(req.Model, usage.Total)
+			if chosen.id != "" && chosen.id != req.Model {
+				s.modelLimits.recordTokens(chosen.id, usage.Total)
+			}
+		}
+		s.analytics.record(usageEvent{
+			Key:      keyName,
+			Model:    req.Model,
+			Backend:  servedBy,
+			Protocol: "ollama",
+			Status:   status,
+			MS:       time.Since(started).Milliseconds(),
+			Input:    usage.Input,
+			Output:   usage.Output,
+			Total:    usage.Total,
+			Rejected: status == http.StatusTooManyRequests,
+		})
+		slog.Info("request", "key", keyName, "model", req.Model, "kind", "ollama", "inflight", inflightID, "backend", servedBy, "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body), "in_tokens", usage.Input, "out_tokens", usage.Output)
+	}
 	if err != nil {
 		if errors.Is(err, backend.ErrNoBudget) {
+			audit(http.StatusServiceUnavailable)
 			writeOllamaError(w, http.StatusServiceUnavailable, "the model does not fit in this backend's memory budget")
 			return
 		}
 		var full *concurrencyError
 		if errors.As(err, &full) {
 			w.Header().Set("Retry-After", "1")
+			audit(http.StatusTooManyRequests)
 			writeOllamaError(w, http.StatusTooManyRequests, full.Error())
 			return
 		}
+		var mlim *modelLimitError
+		if errors.As(err, &mlim) {
+			w.Header().Set("Retry-After", retryAfterErr(err))
+			audit(http.StatusTooManyRequests)
+			writeOllamaError(w, http.StatusTooManyRequests, mlim.Error())
+			return
+		}
+		var cool *coolingError
+		if errors.As(err, &cool) {
+			w.Header().Set("Retry-After", retryAfterErr(err))
+			audit(http.StatusServiceUnavailable)
+			writeOllamaError(w, http.StatusServiceUnavailable, cool.Error())
+			return
+		}
 		slog.Warn("ollama chat failed", "model", req.Model, "skipped", skipped, "err", err)
+		audit(http.StatusBadGateway)
 		writeOllamaError(w, http.StatusBadGateway, "the backend did not answer; see the modelmux log")
 		return
 	}
 	defer resp.Body.Close()
-
-	keyName := "open"
-	if e, ok := entryFrom(r.Context()); ok {
-		keyName = e.k.Name
-	}
-	slog.Info("request", "key", keyName, "model", req.Model, "kind", "ollama", "backend", chosen.b.Name(), "status", resp.StatusCode, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
+	defer func() { audit(resp.StatusCode) }()
 
 	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(chosen.b.Name()))
 	if resp.StatusCode != http.StatusOK {
@@ -250,15 +329,15 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		return
 	}
 	if stream {
-		s.ollamaStream(w, resp.Body, req.Model, started, generate)
+		usage = s.ollamaStream(w, resp.Body, req.Model, started, generate)
 		return
 	}
-	s.ollamaAnswer(w, resp.Body, req.Model, started, generate)
+	usage = s.ollamaAnswer(w, resp.Body, req.Model, started, generate)
 }
 
 // ollamaStream writes one NDJSON object per delta, which is what an Ollama
 // client reads: done stays false until the last object carries the totals.
-func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model string, started time.Time, generate bool) {
+func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model string, started time.Time, generate bool) tokenUsage {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
@@ -275,7 +354,7 @@ func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model strin
 	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8<<20)
-	var eval int
+	var usage tokenUsage
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -293,14 +372,25 @@ func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model strin
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
 				CompletionTokens int `json:"completion_tokens"`
+				TotalTokens      int `json:"total_tokens"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
 			continue
 		}
-		if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-			eval = chunk.Usage.CompletionTokens
+		if chunk.Usage != nil {
+			if chunk.Usage.PromptTokens > 0 {
+				usage.Input = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				usage.Output = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.TotalTokens > 0 {
+				usage.Total = chunk.Usage.TotalTokens
+			}
+			usage.normalize()
 		}
 		for _, ch := range chunk.Choices {
 			text := ch.Delta.Content
@@ -321,7 +411,7 @@ func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model strin
 				item["message"] = message
 			}
 			if !write(item) {
-				return
+				return usage
 			}
 		}
 	}
@@ -334,17 +424,21 @@ func (s *Server) ollamaStream(w http.ResponseWriter, body io.Reader, model strin
 	} else {
 		final["message"] = map[string]any{"role": "assistant", "content": ""}
 	}
-	if eval > 0 {
-		final["eval_count"] = eval
+	if usage.Input > 0 {
+		final["prompt_eval_count"] = usage.Input
+	}
+	if usage.Output > 0 {
+		final["eval_count"] = usage.Output
 	}
 	_ = write(final)
+	return usage
 }
 
-func (s *Server) ollamaAnswer(w http.ResponseWriter, body io.Reader, model string, started time.Time, generate bool) {
+func (s *Server) ollamaAnswer(w http.ResponseWriter, body io.Reader, model string, started time.Time, generate bool) tokenUsage {
 	data, err := io.ReadAll(io.LimitReader(body, maxResponseBody))
 	if err != nil {
 		writeOllamaError(w, http.StatusBadGateway, "the backend answer could not be read")
-		return
+		return tokenUsage{}
 	}
 	var up struct {
 		Choices []struct {
@@ -357,11 +451,12 @@ func (s *Server) ollamaAnswer(w http.ResponseWriter, body io.Reader, model strin
 		Usage *struct {
 			PromptTokens     int `json:"prompt_tokens"`
 			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &up); err != nil || len(up.Choices) == 0 {
 		writeOllamaError(w, http.StatusBadGateway, "the backend answered a shape this route cannot translate")
-		return
+		return tokenUsage{}
 	}
 	content, thinking := up.Choices[0].Message.Content, up.Choices[0].Message.Reasoning
 	reason := "stop"
@@ -384,11 +479,15 @@ func (s *Server) ollamaAnswer(w http.ResponseWriter, body io.Reader, model strin
 		}
 		out["message"] = message
 	}
+	var usage tokenUsage
 	if up.Usage != nil {
 		out["prompt_eval_count"] = up.Usage.PromptTokens
 		out["eval_count"] = up.Usage.CompletionTokens
+		usage = tokenUsage{Input: up.Usage.PromptTokens, Output: up.Usage.CompletionTokens, Total: up.Usage.TotalTokens}
+		usage.normalize()
 	}
 	writeJSONStatus(w, http.StatusOK, out)
+	return usage
 }
 
 // ollamaOptions maps the sampling options both APIs share. Runtime options

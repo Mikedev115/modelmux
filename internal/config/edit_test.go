@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -121,4 +122,120 @@ func TestRemoveRouteRefusesAnUnknownModel(t *testing.T) {
 	if !errors.Is(err, ErrNoSuchRoute) {
 		t.Fatalf("want ErrNoSuchRoute, got %v", err)
 	}
+}
+
+// UpsertBackend only looks inside the list for its own kind. A name another
+// kind already uses is appended and then refused by Normalize, not replaced:
+// this pins the actual contract (internal/server/configapi.go:68-70 and
+// docs/cli.md say "whatever its kind", which is not what the code does).
+func TestUpsertBackendSameNameOtherKindRefusedByNormalize(t *testing.T) {
+	c := starter()
+	err := c.UpsertBackend("node", json.RawMessage(`{"name":"local","base_url":"http://10.0.0.2:11435"}`))
+	if err != nil {
+		t.Fatalf("UpsertBackend returned %v; it appends and leaves the clash to Normalize", err)
+	}
+	if len(c.Ollama) != 1 || len(c.Nodes) != 1 {
+		t.Fatalf("after cross-kind upsert: ollama=%d nodes=%d, want 1 and 1", len(c.Ollama), len(c.Nodes))
+	}
+	err = c.Normalize()
+	if err == nil || !strings.Contains(err.Error(), `backend name "local" is used by both ollama and node`) {
+		t.Fatalf("Normalize err = %v, want the duplicate-name refusal", err)
+	}
+}
+
+func TestRemoveBackendSentinels(t *testing.T) {
+	cases := []struct {
+		name        string
+		cfg         *Config
+		kind, entry string
+		want        error
+	}{
+		{"unknown kind", starter(), "lmstudio", "x", ErrNoSuchBackend},
+		{"unknown name", starter(), "node", "desk", ErrNoSuchBackend},
+		{"last backend", starter(), "ollama", "local", ErrLastBackend},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.RemoveBackend(tc.kind, tc.entry); !errors.Is(err, tc.want) {
+				t.Fatalf("RemoveBackend(%q, %q) = %v, want %v", tc.kind, tc.entry, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoveKeyAndRouteSentinels(t *testing.T) {
+	if err := starter().RemoveKey("missing"); !errors.Is(err, ErrNoSuchKey) {
+		t.Fatalf("RemoveKey = %v, want ErrNoSuchKey", err)
+	}
+	if err := starter().RemoveRoute("missing"); !errors.Is(err, ErrNoSuchRoute) {
+		t.Fatalf("RemoveRoute = %v, want ErrNoSuchRoute", err)
+	}
+	if err := starter().RemoveSelector("missing"); !errors.Is(err, ErrNoSuchSelector) {
+		t.Fatalf("RemoveSelector = %v, want ErrNoSuchSelector", err)
+	}
+}
+
+func TestUpsertSelectorReplacesTheSameName(t *testing.T) {
+	c := starter()
+	c.UpsertSelector("fast", Selector{Strategy: SelectorPin, Targets: []string{"m1"}})
+	c.UpsertSelector("fast", Selector{Strategy: SelectorWarm, Targets: []string{"m1", "m2"}})
+	if len(c.Selectors) != 1 {
+		t.Fatalf("want one selector, got %d", len(c.Selectors))
+	}
+	got := c.Selectors["fast"]
+	if got.Strategy != SelectorWarm || len(got.Targets) != 2 {
+		t.Fatalf("selector was not replaced: %+v", got)
+	}
+}
+
+func TestRemoveSelectorDropsTheEntry(t *testing.T) {
+	c := starter()
+	c.Selectors = map[string]Selector{"fast": {Strategy: SelectorPin, Targets: []string{"m1"}}}
+	if err := c.RemoveSelector("fast"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Selectors) != 0 {
+		t.Fatalf("want no selectors, got %d", len(c.Selectors))
+	}
+}
+
+// A failed Normalize runs a map of aliases locally and only assigns it once
+// the whole file passed; AliasOf must not see a half-built map.
+func TestNormalizeFailureLeavesAliasOfUntouched(t *testing.T) {
+	t.Run("fresh config has no aliases after refusal", func(t *testing.T) {
+		c := &Config{
+			LlamaCPP: []LlamaCPPSpec{{
+				Name:   "gpu",
+				Binary: "b",
+				Models: []LlamaModel{{ID: "m1", Path: "a.gguf", Port: 18080, Aliases: []string{"qwen"}}},
+			}},
+			Routes: []Route{{Model: "r", Chain: []string{"m1"}, On: []string{"timeout"}}},
+		}
+		err := c.Normalize()
+		if err == nil || !strings.Contains(err.Error(), "not a trigger") {
+			t.Fatalf("Normalize err = %v, want an invalid trigger refusal after the aliases were read", err)
+		}
+		if target, ok := c.AliasOf("qwen"); ok {
+			t.Fatalf("AliasOf(qwen) = %q, true after a refused Normalize; want false", target)
+		}
+	})
+
+	t.Run("previous map stays, new alias not added", func(t *testing.T) {
+		c, err := Load(write(t, `{"llamacpp":[{"name":"gpu","binary":"b","models":[`+
+			`{"id":"m1","path":"a.gguf","port":18080,"aliases":["qwen"]}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.LlamaCPP[0].Models[0].Aliases = []string{"qwen", "fresh"}
+		c.Routes = []Route{{Model: "r", Chain: []string{"m1"}, On: []string{"timeout"}}}
+		if err := c.Normalize(); err == nil || !strings.Contains(err.Error(), "not a trigger") {
+			t.Fatalf("Normalize err = %v, want an invalid trigger refusal", err)
+		}
+		if target, ok := c.AliasOf("qwen"); !ok || target != "m1" {
+			t.Fatalf("AliasOf(qwen) = %q, %v; previous resolution should stay", target, ok)
+		}
+		if target, ok := c.AliasOf("fresh"); ok {
+			t.Fatalf("AliasOf(fresh) = %q, true; refused Normalize leaked a half-built alias map", target)
+		}
+	})
 }

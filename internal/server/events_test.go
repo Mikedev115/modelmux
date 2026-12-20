@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -170,6 +171,69 @@ func TestEventsSendsStateThenStaysQuiet(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the handler did not return when the client disconnected")
+	}
+}
+
+// A live clock advances the uptime on every tick. That alone is not a state
+// change: the stream keeps one frame, still carrying the current uptime when
+// something else changes.
+func TestEventsIgnoresUptimeAlone(t *testing.T) {
+	s, _ := newTestServer("sesame")
+	fastEvents(t)
+	base := time.Now()
+	var ticks atomic.Int64
+	s.clock = func() time.Time {
+		return base.Add(time.Duration(ticks.Add(1)) * 2 * time.Second)
+	}
+
+	rec, cancel, done := openEvents(t, s, "sesame")
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("the handler did not return when the client disconnected")
+		}
+	}()
+
+	first := waitForFrames(t, rec, 1)[0]
+	deadline := time.Now().Add(2 * time.Second)
+	for ticks.Load() < 20 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := ticks.Load(); got < 20 {
+		t.Fatalf("only %d ticks passed, want at least 20", got)
+	}
+	time.Sleep(2 * eventsInterval)
+	if got := frames(rec.body()); len(got) != 1 {
+		t.Fatalf("a live uptime alone sent %d frames, want 1: %q", len(got), rec.body())
+	}
+
+	s.paused.Store(true)
+	second := waitForFrames(t, rec, 2)[1]
+	parse := func(frame string) (uptime int64, paused bool) {
+		data, ok := strings.CutPrefix(frame, "event: state\ndata: ")
+		if !ok {
+			t.Fatalf("frame = %q, want state data", frame)
+		}
+		var snap struct {
+			Machine struct {
+				UptimeSeconds int64 `json:"uptime_s"`
+			} `json:"machine"`
+			Paused bool `json:"paused"`
+		}
+		if err := json.Unmarshal([]byte(data), &snap); err != nil {
+			t.Fatalf("frame data %q: %v", data, err)
+		}
+		return snap.Machine.UptimeSeconds, snap.Paused
+	}
+	firstUp, firstPaused := parse(first)
+	secondUp, secondPaused := parse(second)
+	if secondUp <= firstUp || secondUp <= 0 {
+		t.Fatalf("uptime_s = %d then %d, want the second frame to carry the advanced clock", firstUp, secondUp)
+	}
+	if firstPaused || !secondPaused {
+		t.Fatalf("paused = %v then %v, want false then true", firstPaused, secondPaused)
 	}
 }
 
