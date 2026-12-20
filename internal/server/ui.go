@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"strings"
 )
 
 //go:embed ui
@@ -21,17 +22,20 @@ var uiAssets = func() fs.FS {
 
 // uiCSP is the page's whole permission list: no outside host, no inline
 // script, no form post. Every asset it needs is embedded beside it.
-const uiCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+const uiCSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 // uiPages are the paths that answer with the shell. The shell reads
 // location.pathname and draws the page; anything not named here is a 404, so
 // a mistyped route never looks like a page that broke.
 var uiPages = map[string]bool{
-	"/":         true,
-	"/models":   true,
-	"/backends": true,
-	"/routes":   true,
-	"/try":      true,
+	"/":          true,
+	"/connect":   true,
+	"/models":    true,
+	"/backends":  true,
+	"/routes":    true,
+	"/analytics": true,
+	"/settings":  true,
+	"/try":       true,
 }
 
 // uiAssetsHandler serves the embedded files and forbids caching them. An
@@ -71,6 +75,12 @@ func uiAssetsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uiSecurityHeaders(w)
 		w.Header().Set("Cache-Control", "no-store")
+		// mime does not know .woff2 on every OS the hub runs on, and with
+		// nosniff a sniffed application/octet-stream makes the browser
+		// refuse the embedded fonts.
+		if strings.HasSuffix(r.URL.Path, ".woff2") {
+			w.Header().Set("Content-Type", "font/woff2")
+		}
 		files.ServeHTTP(w, r)
 	})
 }

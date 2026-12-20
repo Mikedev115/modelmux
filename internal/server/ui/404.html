@@ -3,14 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>modelmux · not found</title>
+<title>modelmux · Not found</title>
 <link rel="stylesheet" href="/ui/app.css">
+<link rel="icon" href="/ui/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<main class="view">
-<h1>Not found</h1>
-<p class="lede">This hub answers <code>/</code>, <code>/models</code>, <code>/backends</code>, <code>/routes</code>, <code>/try</code>, and the OpenAI routes under <code>/v1</code>. Nothing lives at this address.</p>
-<p><a href="/">Back to the overview</a></p>
+<main class="view nf-wrap">
+  <div class="card nf-card">
+    <div class="nf-brand">
+      <span class="brand-mark lg" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 23V9.5L16 17.5L25 9.5V23"/>
+          <circle cx="16" cy="23" r="1.8" fill="currentColor" stroke="none"/>
+        </svg>
+      </span>
+      <div>
+        <div class="nf-code mono">404</div>
+        <h1>Not found</h1>
+      </div>
+    </div>
+    <p class="lede">This hub answers <code>/</code>, <code>/models</code>, <code>/backends</code>, <code>/routes</code>, <code>/try</code>, and the OpenAI routes under <code>/v1</code>. Nothing lives at this address.</p>
+    <div class="nf-links">
+      <a class="btn-link primary" href="/">Back to the overview</a>
+      <a class="btn-link" href="/models">Models</a>
+      <a class="btn-link" href="/backends">Backends</a>
+      <a class="btn-link" href="/try">Try</a>
+    </div>
+  </div>
 </main>
 </body>
 </html>

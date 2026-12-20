@@ -1,0 +1,243 @@
+/* Design Tokens & Embedded Fonts for modelmux Console
+   Modern Apple-inspired dark-first precision with self-hosted Inter (Latin) +
+   IBM Plex Sans Thai (Loopless) and full-color provider brand tokens. */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/ui/fonts/inter-latin-400.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/ui/fonts/inter-latin-500.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/ui/fonts/inter-latin-600.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/ui/fonts/inter-latin-700.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/ui/fonts/plex-thai-sans-thai-400.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/ui/fonts/plex-thai-sans-thai-500.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/ui/fonts/plex-thai-sans-thai-600.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/ui/fonts/plex-thai-sans-thai-700.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Surface hierarchy: L0 Chrome -> L1 Canvas -> L2 Panel -> L3 Card -> L4 Control */
+  --chrome: #09090b;
+  --bg: #0b0b0e;
+  --dot: rgba(255, 255, 255, 0.06);
+  --panel: #0f1014;
+  --surface: #14151a;
+  --surface-hover: #1a1b22;
+  --well: #0d0e12;
+  --control: #1e2028;
+  --control-hover: #272a34;
+  --control-active: #323643;
+
+  /* Text & borders */
+  --ink: #f4f4f6;
+  --ink-2: #a8abb6;
+  --dim: #7c808e;
+  --faint: #525563;
+  --line: #22242d;
+  --line-strong: #343746;
+  --line-dash: #2e3140;
+
+  /* Primary action */
+  --primary-bg: #f4f4f6;
+  --primary-ink: #0b0b0e;
+  --primary-hover: #ffffff;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-line: rgba(59, 130, 246, 0.36);
+  --purple: #a855f7;
+  --purple-soft: rgba(168, 85, 247, 0.14);
+
+  /* Semantic status */
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --ok-line: rgba(52, 211, 153, 0.32);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --warn-line: rgba(245, 158, 11, 0.36);
+  --bad: #f87171;
+  --bad-soft: rgba(248, 113, 113, 0.12);
+  --bad-line: rgba(248, 113, 113, 0.35);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.12);
+  --info-line: rgba(96, 165, 250, 0.34);
+
+  /* Full-color provider & model-family brand tokens */
+  --brand-anthropic: #d97757;
+  --brand-anthropic-bg: rgba(217, 119, 87, 0.16);
+  --brand-openai: #10a37f;
+  --brand-openai-bg: rgba(16, 163, 127, 0.16);
+  --brand-google: #4285f4;
+  --brand-google-bg: rgba(66, 133, 244, 0.16);
+  --brand-ollama: #10b981;
+  --brand-ollama-bg: rgba(255, 255, 255, 0.08);
+  --brand-llamacpp: #f97316;
+  --brand-llamacpp-bg: rgba(249, 115, 22, 0.16);
+  --brand-lmstudio: #a855f7;
+  --brand-lmstudio-bg: rgba(168, 85, 247, 0.16);
+  --brand-xai: #f4f4f6;
+  --brand-xai-bg: rgba(255, 255, 255, 0.1);
+  --brand-deepseek: #4d6bfe;
+  --brand-deepseek-bg: rgba(77, 107, 254, 0.16);
+  --brand-qwen: #8b5cf6;
+  --brand-qwen-bg: rgba(139, 92, 246, 0.16);
+  --brand-llama: #0668e1;
+  --brand-llama-bg: rgba(6, 104, 225, 0.16);
+  --brand-mistral: #f59e0b;
+  --brand-mistral-bg: rgba(245, 158, 11, 0.16);
+  --brand-glm: #3859ff;
+  --brand-glm-bg: rgba(56, 89, 255, 0.16);
+  --brand-openrouter: #6366f1;
+  --brand-openrouter-bg: rgba(99, 102, 241, 0.16);
+  --brand-groq: #f55036;
+  --brand-groq-bg: rgba(245, 80, 54, 0.16);
+  --brand-node: #38bdf8;
+  --brand-node-bg: rgba(56, 189, 248, 0.16);
+  --brand-embedding: #14b8a6;
+  --brand-embedding-bg: rgba(20, 184, 166, 0.16);
+
+  /* Elevation & topology wires */
+  --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.4), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-hero: 0 24px 60px rgba(0, 0, 0, 0.58), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+  --shadow-modal: 0 28px 80px rgba(0, 0, 0, 0.72);
+  --wire: #4a4d5e;
+  --wire-active: #a1a5b5;
+  --wire-glow: #f4f4f6;
+  --skel-a: #181920;
+  --skel-b: #242630;
+
+  /* Shell geometry */
+  --sidebar-w: 236px;
+  --sidebar-rail-w: 58px;
+  --topbar-h: 48px;
+  --dock-h: 34px;
+
+  /* Radii, typography & motion */
+  --radius-xs: 6px;
+  --radius-sm: 9px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --sans: "Inter", "IBM Plex Sans Thai", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Noto Sans Thai", system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Stacking layers */
+  --z-topbar: 20;
+  --z-drawer: 25;
+  --z-sidebar: 30;
+  --z-backdrop: 35;
+  --z-toast: 60;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --chrome: #f8f9fb;
+  --bg: #f3f5f8;
+  --dot: rgba(15, 23, 42, 0.075);
+  --panel: #ffffff;
+  --surface: #ffffff;
+  --surface-hover: #fafbfd;
+  --well: #f1f3f7;
+  --control: #eceff4;
+  --control-hover: #e2e6ee;
+  --control-active: #d7dce6;
+
+  --ink: #111318;
+  --ink-2: #4b505d;
+  --dim: #6b7280;
+  --faint: #9ca3af;
+  --line: #e4e7ee;
+  --line-strong: #cbd1dd;
+  --line-dash: #cfd5e0;
+
+  --primary-bg: #14151a;
+  --primary-ink: #ffffff;
+  --primary-hover: #272932;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-line: rgba(37, 99, 235, 0.32);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.1);
+
+  --brand-ollama: #18181b;
+  --brand-ollama-bg: rgba(24, 24, 27, 0.08);
+  --brand-xai: #0f1419;
+  --brand-xai-bg: rgba(15, 20, 25, 0.08);
+
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.1);
+  --ok-line: rgba(5, 150, 105, 0.32);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --warn-line: rgba(217, 119, 6, 0.38);
+  --bad: #dc2626;
+  --bad-soft: rgba(220, 38, 38, 0.09);
+  --bad-line: rgba(220, 38, 38, 0.35);
+  --info: #2563eb;
+  --info-soft: rgba(37, 99, 235, 0.09);
+  --info-line: rgba(37, 99, 235, 0.32);
+
+  --shadow-card: 0 6px 20px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-hero: 0 18px 46px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.18);
+  --wire: #b8becb;
+  --wire-active: #525766;
+  --wire-glow: #111318;
+  --skel-a: #e8ebf1;
+  --skel-b: #f3f5f8;
+}

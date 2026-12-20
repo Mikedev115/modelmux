@@ -1,112 +1,512 @@
-import { el, fmtBytes, skeleton } from '/ui/lib.js';
+import {
+  api,
+  backendKind,
+  copyText,
+  el,
+  fmtBytes,
+  fmtCompact,
+  navigate,
+  skeleton,
+  toast,
+} from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
+import { brandTile, icon, inferBrand } from '/ui/icons.js';
 
-// filterText and openId survive a redraw: the hub is polled, and a reload must
-// not close the popup or lose what was typed.
 let filterText = '';
+let filterMode = 'all';
 let openId = null;
+
+function canChat(m) {
+  return !m.capabilities || m.capabilities.includes('chat');
+}
+
+function hasLimit(m) {
+  const lim = m && m.limit;
+  return Boolean(lim && (lim.concurrency > 0 || lim.rpm > 0 || lim.tpm > 0 || lim.daily_tokens > 0));
+}
+
+function hasSetting(m) {
+  const s = m && m.setting;
+  if (!s) return false;
+  return Boolean(
+    m.disabled
+    || (s.aliases && s.aliases.length)
+    || s.max_context > 0
+    || s.temperature !== undefined
+    || s.max_tokens > 0
+    || s.priority !== 0,
+  );
+}
+
+function formatLimitSummary(lim) {
+  if (!lim) return t('models_limit_none');
+  const parts = [];
+  if (lim.concurrency > 0) parts.push('Conc ' + lim.concurrency);
+  if (lim.rpm > 0) parts.push(lim.rpm + ' RPM');
+  if (lim.tpm > 0) parts.push(fmtCompact(lim.tpm) + ' TPM');
+  if (lim.daily_tokens > 0) parts.push(fmtCompact(lim.daily_tokens) + '/d');
+  return parts.length ? parts.join(' · ') : t('models_limit_none');
+}
+
+function parseAliases(raw) {
+  return String(raw || '')
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter((s) => s !== '');
+}
 
 export function render(root, state) {
   const d = state.data;
+  const totalCount = d && d.models ? d.models.length : 0;
+
   root.append(
-    el('h1', { text: t('nav_models') }),
-    el('p', { class: 'lede', text: t('models_lede') }),
+    el('div', { class: 'page-head' },
+      el('div', { class: 'page-head-text' },
+        el('h1', { text: t('nav_models') }),
+        el('p', { class: 'lede', text: t('models_lede') })),
+      d ? el('div', { class: 'page-head-actions' },
+        el('span', { class: 'chip solid', text: t('models_count', String(totalCount)) })) : null),
   );
+
   if (!d) {
     root.append(skeleton(6));
     return;
   }
-  if (!(d.models || []).length) {
-    root.append(el('p', { class: 'dim', text: t('models_none') }));
+  const allModels = d.models || [];
+  if (!allModels.length) {
+    root.append(el('div', { class: 'empty-state' },
+      icon('models'),
+      el('p', { text: t('models_none') }),
+      el('button', { type: 'button', class: 'primary', text: t('nav_backends'), onclick: () => navigate('/backends') })));
     return;
   }
 
+  const admin = d.admin === true;
   const filter = el('input', { type: 'search', placeholder: t('models_filter'), 'aria-label': t('models_filter') });
   filter.value = filterText;
-  const body = el('tbody');
-  const table = el('table', {},
-    el('thead', {}, el('tr', {},
-      el('th', { text: t('col_model') }),
-      el('th', { text: t('col_backend') }),
-      el('th', { text: t('col_context') }),
-      el('th', { text: t('col_quant') }),
-      el('th', { text: t('col_size') }),
-      el('th', { text: t('col_state') }))),
-    body);
 
+  const modes = [
+    ['all', t('models_all')],
+    ['loaded', t('models_loaded_only')],
+    ['local', t('models_local_only')],
+    ['remote', t('models_remote_only')],
+    ['limited', t('models_limited_only')],
+    ['disabled', t('models_disabled_only')],
+  ];
+  const modeButtons = [];
+  const seg = el('div', { class: 'seg-pills', role: 'group' });
+  for (const [key, label] of modes) {
+    const btn = el('button', {
+      type: 'button',
+      'aria-pressed': filterMode === key ? 'true' : 'false',
+      text: label,
+      onclick: () => {
+        filterMode = key;
+        for (const item of modeButtons) item.btn.setAttribute('aria-pressed', item.key === filterMode ? 'true' : 'false');
+        draw();
+      },
+    });
+    modeButtons.push({ key, btn });
+    seg.append(btn);
+  }
+
+  const grid = el('div', { class: 'model-grid' });
+
+  // ---- Editable Model Detail & Settings Modal -----------------------------
   const title = el('strong', { class: 'mono', id: 'model-title' });
-  const copy = el('button', { type: 'button', class: 'ghost', text: t('copy_id') });
-  const close = el('button', { type: 'button', class: 'ghost', text: t('close') });
+  const copy = el('button', { type: 'button', class: 'ghost sm' }, icon('copy', 'ico-xs'), el('span', { text: t('copy_id') }));
+  const close = el('button', { type: 'button', class: 'icon-btn', 'aria-label': t('close') }, icon('close', 'ico-sm'));
   const facts = el('dl', { class: 'kv' });
-  const dialog = el('dialog', { class: 'modal', 'aria-labelledby': 'model-title' },
+  const formWrap = el('div', { class: 'model-edit-sections' });
+  const statusMsg = el('p', { class: 'status', role: 'status', hidden: true });
+  const foot = el('div', { class: 'modal-foot' });
+
+  const dialog = el('dialog', { class: 'modal model-detail-modal', 'aria-labelledby': 'model-title' },
     el('div', { class: 'modal-head' }, title, el('div', { class: 'modal-actions' }, copy, close)),
-    el('div', { class: 'modal-body' }, facts));
+    el('div', { class: 'modal-body' },
+      el('div', { class: 'well' }, facts),
+      formWrap,
+      statusMsg),
+    foot);
 
   close.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => {
-    openId = null;
-  });
-  // A click outside the box lands on the dialog element itself: that is the
-  // backdrop, and it closes, which is what a popup is expected to do.
-  dialog.addEventListener('click', (ev) => {
-    if (ev.target === dialog) dialog.close();
-  });
+  dialog.addEventListener('close', () => { openId = null; });
+  dialog.addEventListener('click', (ev) => { if (ev.target === dialog) dialog.close(); });
   copy.addEventListener('click', async () => {
     const id = title.textContent;
-    try {
-      await navigator.clipboard.writeText(id);
-      copy.textContent = t('copied');
-    } catch (err) {
-      // A browser that refuses the clipboard still lets the reader copy by
-      // hand: select the id and say so, rather than looking broken.
-      const range = document.createRange();
-      range.selectNodeContents(title);
-      const pick = window.getSelection();
-      pick.removeAllRanges();
-      pick.addRange(range);
-      copy.textContent = t('copy_hint');
-    }
-    setTimeout(() => {
-      copy.textContent = t('copy_id');
-    }, 1800);
+    const ok = await copyText(id, title);
+    toast(ok ? t('copied') : t('copy_hint'), ok ? 'ok' : '');
   });
 
   function show(m) {
     openId = m.id;
     title.textContent = m.id;
-    facts.replaceChildren(
-      el('dt', { text: t('detail_backend') }), el('dd', { text: m.backend }),
+    statusMsg.hidden = true;
+    statusMsg.textContent = '';
+
+    const setting = m.setting || {};
+    const lim = m.limit || {};
+
+    const rows = [
+      el('dt', { text: t('detail_backend') }), el('dd', { text: m.backend + (m.remote ? ' (' + t('models_remote') + ')' : '') }),
       el('dt', { text: t('detail_context') }), el('dd', { text: m.context_length ? String(m.context_length) : '—' }),
       el('dt', { text: t('detail_quant') }), el('dd', { text: m.quant || '—' }),
       el('dt', { text: t('detail_size') }), el('dd', { text: fmtBytes(m.size_bytes) }),
-      el('dt', { text: t('detail_state') }), el('dd', { text: m.loaded ? t('state_loaded') : t('state_idle') }));
+      el('dt', { text: t('detail_state') }), el('dd', {},
+        el('div', { class: 'chips' },
+          el('span', { class: 'chip' + (m.loaded ? ' ok' : ''), text: m.loaded ? t('state_loaded') : t('state_idle') }),
+          m.disabled ? el('span', { class: 'chip bad', text: t('models_status_disabled') }) : el('span', { class: 'chip ok', text: t('models_status_enabled') }))),
+    ];
+    if (m.capabilities && m.capabilities.length) {
+      rows.push(el('dt', { text: t('detail_caps') }), el('dd', { text: m.capabilities.join(', ') }));
+    }
+    if (m.meta) {
+      for (const [k, v] of Object.entries(m.meta)) {
+        rows.push(el('dt', { text: k }), el('dd', { text: String(v) }));
+      }
+    }
+    facts.replaceChildren(...rows);
+
+    // Editable controls
+    let enabledVal = !m.disabled;
+    const enableSwitch = el('button', {
+      type: 'button',
+      class: 'switch',
+      role: 'switch',
+      'aria-checked': enabledVal ? 'true' : 'false',
+      disabled: !admin,
+      'data-field': 'enabled',
+    }, el('span', { class: 'switch-thumb' }));
+    const enableLabel = el('span', { class: 'model-switch-label', text: enabledVal ? t('models_status_enabled') : t('models_status_disabled') });
+    enableSwitch.addEventListener('click', () => {
+      if (!admin) return;
+      enabledVal = !enabledVal;
+      enableSwitch.setAttribute('aria-checked', enabledVal ? 'true' : 'false');
+      enableLabel.textContent = enabledVal ? t('models_status_enabled') : t('models_status_disabled');
+    });
+
+    const aliasInput = el('input', {
+      type: 'text',
+      value: (setting.aliases || []).join(', '),
+      placeholder: t('models_alias_ph'),
+      disabled: !admin,
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'data-field': 'aliases',
+    });
+    const maxCtxInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '1024',
+      value: setting.max_context ? String(setting.max_context) : '',
+      placeholder: m.context_length ? String(m.context_length) : '0',
+      disabled: !admin,
+      'data-field': 'max_context',
+    });
+    const concInput = el('input', {
+      type: 'number',
+      min: '0',
+      value: lim.concurrency ? String(lim.concurrency) : '0',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'concurrency',
+    });
+    const rpmInput = el('input', {
+      type: 'number',
+      min: '0',
+      value: lim.rpm ? String(lim.rpm) : '0',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'rpm',
+    });
+    const tpmInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '1000',
+      value: lim.tpm ? String(lim.tpm) : '0',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'tpm',
+    });
+    const dailyInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '10000',
+      value: lim.daily_tokens ? String(lim.daily_tokens) : '0',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'daily_tokens',
+    });
+    const tempInput = el('input', {
+      type: 'number',
+      min: '0',
+      max: '2',
+      step: '0.1',
+      value: setting.temperature !== undefined && setting.temperature !== null ? String(setting.temperature) : '',
+      placeholder: t('models_default_unset'),
+      disabled: !admin,
+      'data-field': 'temperature',
+    });
+    const maxTokInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '256',
+      value: setting.max_tokens ? String(setting.max_tokens) : '',
+      placeholder: t('models_default_unset'),
+      disabled: !admin,
+      'data-field': 'max_tokens',
+    });
+    const prioInput = el('input', {
+      type: 'number',
+      step: '1',
+      value: setting.priority ? String(setting.priority) : '0',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'priority',
+    });
+
+    formWrap.replaceChildren(
+      el('div', { class: 'model-edit-group', 'data-field': 'model_settings' },
+        el('div', { class: 'model-edit-head' },
+          el('strong', { text: t('models_sec_general') }),
+          el('div', { class: 'model-switch-wrap' }, enableLabel, enableSwitch)),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field wide' },
+            el('span', { text: t('models_alias_label') }),
+            aliasInput,
+            el('small', { class: 'field-hint', text: t('models_alias_hint') })))),
+      el('div', { class: 'model-edit-group' },
+        el('div', { class: 'model-edit-head' },
+          el('strong', { text: t('models_sec_limits') }),
+          el('span', { class: 'dim', text: t('models_limit_zero_hint') })),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field' }, el('span', { text: t('models_limit_conc') }), concInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_limit_rpm') }), rpmInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_limit_tpm') }), tpmInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_limit_daily') }), dailyInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_max_ctx_label') }), maxCtxInput))),
+      el('div', { class: 'model-edit-group' },
+        el('div', { class: 'model-edit-head' },
+          el('strong', { text: t('models_sec_defaults') })),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field' }, el('span', { text: t('models_temp_label') }), tempInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_max_tok_label') }), maxTokInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_priority_label') }), prioInput))),
+    );
+
+    const actions = [];
+    if (admin && m.loaded) {
+      const unloadBtn = el('button', { type: 'button', class: 'danger' },
+        icon('power', 'ico-sm'),
+        el('span', { text: t('detail_unload') }));
+      unloadBtn.addEventListener('click', async () => {
+        unloadBtn.disabled = true;
+        try {
+          const res = await api('/hub/v1/models/' + encodeURIComponent(m.id) + '/unload', { method: 'POST' });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            toast(t('detail_unload_fail') + ((data && data.error && data.error.message) || String(res.status)), 'bad');
+            unloadBtn.disabled = false;
+            return;
+          }
+          toast(t('detail_unloaded', m.id), 'ok');
+          dialog.close();
+          window.dispatchEvent(new Event('modelmux:refresh'));
+        } catch (err) {
+          toast(t('detail_unload_fail') + err.message, 'bad');
+          unloadBtn.disabled = false;
+        }
+      });
+      actions.push(unloadBtn);
+    }
+
+    if (admin && (hasLimit(m) || hasSetting(m))) {
+      const resetBtn = el('button', { type: 'button', class: 'ghost', text: t('models_reset_btn') });
+      resetBtn.addEventListener('click', async () => {
+        resetBtn.disabled = true;
+        try {
+          const res = await api('/hub/v1/models/' + encodeURIComponent(m.id) + '/settings', { method: 'DELETE' });
+          if (!res.ok) {
+            const data = await res.json().catch(() => null);
+            toast(t('models_save_fail') + ((data && data.error && data.error.message) || String(res.status)), 'bad');
+            return;
+          }
+          toast(t('models_reset_ok', m.id), 'ok');
+          dialog.close();
+          window.dispatchEvent(new Event('modelmux:refresh'));
+        } catch (err) {
+          toast(t('models_save_fail') + err.message, 'bad');
+        } finally {
+          resetBtn.disabled = false;
+        }
+      });
+      actions.push(resetBtn);
+    }
+
+    if (canChat(m) && !m.disabled) {
+      actions.push(el('button', {
+        type: 'button',
+        class: 'ghost',
+        onclick: () => {
+          dialog.close();
+          navigate('/try', { type: 'try-model', model: m.id });
+        },
+      }, icon('play', 'ico-sm'), el('span', { text: t('detail_try') })));
+    }
+
+    if (admin) {
+      const saveBtn = el('button', { type: 'button', class: 'primary', text: t('models_save_btn') });
+      saveBtn.addEventListener('click', async () => {
+        statusMsg.hidden = true;
+        const tempRaw = tempInput.value.trim();
+        let tempVal = null;
+        if (tempRaw !== '') {
+          const parsed = Number(tempRaw);
+          if (Number.isNaN(parsed) || parsed < 0 || parsed > 2) {
+            statusMsg.textContent = t('models_temp_invalid');
+            statusMsg.className = 'status bad';
+            statusMsg.hidden = false;
+            return;
+          }
+          tempVal = parsed;
+        }
+        const payload = {
+          enabled: enabledVal,
+          aliases: parseAliases(aliasInput.value),
+          max_context: Math.max(0, Math.floor(Number(maxCtxInput.value) || 0)),
+          max_tokens: Math.max(0, Math.floor(Number(maxTokInput.value) || 0)),
+          priority: Math.trunc(Number(prioInput.value) || 0),
+          limit: {
+            concurrency: Math.max(0, Math.floor(Number(concInput.value) || 0)),
+            rpm: Math.max(0, Math.floor(Number(rpmInput.value) || 0)),
+            tpm: Math.max(0, Math.floor(Number(tpmInput.value) || 0)),
+            daily_tokens: Math.max(0, Math.floor(Number(dailyInput.value) || 0)),
+          },
+        };
+        if (tempVal !== null) payload.temperature = tempVal;
+
+        saveBtn.disabled = true;
+        try {
+          const res = await api('/hub/v1/models/' + encodeURIComponent(m.id) + '/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            const msg = (data && data.error && data.error.message) || String(res.status);
+            statusMsg.textContent = t('models_save_fail') + msg;
+            statusMsg.className = 'status bad';
+            statusMsg.hidden = false;
+            return;
+          }
+          toast(t('models_saved_ok', m.id), 'ok');
+          dialog.close();
+          window.dispatchEvent(new Event('modelmux:refresh'));
+        } catch (err) {
+          statusMsg.textContent = t('models_save_fail') + err.message;
+          statusMsg.className = 'status bad';
+          statusMsg.hidden = false;
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+      actions.push(saveBtn);
+    }
+
+    foot.replaceChildren(...actions);
+    foot.hidden = actions.length === 0;
     if (!dialog.open) dialog.showModal();
   }
 
   function draw() {
     const q = filter.value.trim().toLowerCase();
-    body.replaceChildren();
-    const rows = (d.models || []).filter((m) => !q || m.id.toLowerCase().includes(q) || m.backend.toLowerCase().includes(q));
+    grid.replaceChildren();
+    const rows = allModels.filter((m) => {
+      if (filterMode === 'loaded' && !m.loaded) return false;
+      if (filterMode === 'local' && m.remote) return false;
+      if (filterMode === 'remote' && !m.remote) return false;
+      if (filterMode === 'limited' && !hasLimit(m)) return false;
+      if (filterMode === 'disabled' && !m.disabled) return false;
+      if (q) {
+        const aliases = (m.setting && m.setting.aliases) || [];
+        const matchAlias = aliases.some((a) => a.toLowerCase().includes(q));
+        if (!m.id.toLowerCase().includes(q) && !m.backend.toLowerCase().includes(q) && !matchAlias) return false;
+      }
+      return true;
+    });
+
     if (!rows.length) {
-      body.append(el('tr', {}, el('td', { colspan: '6', class: 'dim', text: t('models_no_match') })));
+      grid.append(el('div', { class: 'card dim', text: t('models_no_match') }));
       return;
     }
+
     for (const m of rows) {
-      const tr = el('tr', { 'data-id': m.id, tabindex: '0' },
-        el('td', { class: 'mono' }, el('span', { class: 'dot' + (m.loaded ? ' ok' : '') }), m.id),
-        m.remote ? el('td', {}, m.backend, el('span', { class: 'chip remote', text: t('models_remote') })) : el('td', { text: m.backend }),
-        el('td', { class: 'mono dim', text: m.context_length ? String(m.context_length) : '—' }),
-        el('td', { class: 'dim', text: m.quant || '—' }),
-        el('td', { class: 'mono dim', text: fmtBytes(m.size_bytes) }),
-        el('td', { class: m.loaded ? 'mono' : 'mono dim', text: m.loaded ? t('state_loaded') : t('state_idle') }));
-      tr.addEventListener('click', () => show(m));
-      tr.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          show(m);
-        }
-      });
-      body.append(tr);
+      const kind = backendKind(m.backend);
+      const modelBrand = inferBrand(m.id, kind, m.remote);
+      const provBrand = inferBrand(m.backend, kind, m.remote);
+      const limited = hasLimit(m);
+      const setting = m.setting || {};
+
+      const metaParts = [
+        el('span', { class: 'chip' }, brandTile(provBrand, 'sm'), el('span', { text: m.backend })),
+      ];
+      if (m.context_length) metaParts.push(el('span', { class: 'mono', text: fmtCompact(m.context_length) + ' ctx' }));
+      if (m.quant) metaParts.push(el('span', { text: m.quant }));
+      if (m.size_bytes) metaParts.push(el('span', { class: 'mono', text: fmtBytes(m.size_bytes) }));
+
+      const capsRow = el('div', { class: 'chips' });
+      for (const cap of m.capabilities || []) {
+        capsRow.append(el('span', { class: 'chip', text: cap }));
+      }
+      if (m.remote) capsRow.append(el('span', { class: 'chip remote', text: t('models_remote') }));
+      for (const alias of setting.aliases || []) {
+        capsRow.append(el('span', { class: 'chip info', text: 'alias: ' + alias }));
+      }
+      if (setting.priority) {
+        capsRow.append(el('span', { class: 'chip solid', text: 'P' + setting.priority }));
+      }
+
+      const limitBar = el('div', { class: 'model-limit-bar' + (limited ? ' active' : '') },
+        el('div', { class: 'model-limit-text' },
+          el('div', { class: 'model-limit-lbl', text: t('models_limit_live') }),
+          el('div', { class: 'model-limit-val', text: formatLimitSummary(m.limit) })),
+        admin ? el('button', {
+          type: 'button',
+          class: 'sm',
+          onclick: (ev) => {
+            ev.stopPropagation();
+            show(m);
+          },
+        }, icon('settings', 'ico-xs'), el('span', { text: t('models_configure_btn') })) : null);
+
+      const statusBadge = m.disabled
+        ? el('span', { class: 'chip bad', text: t('models_status_disabled') })
+        : el('span', { class: 'chip' + (m.loaded ? ' ok' : ''), text: m.loaded ? t('state_loaded') : t('state_idle') });
+
+      const card = el('article', { class: 'model-card' + (m.disabled ? ' is-disabled' : ''), 'data-id': m.id },
+        el('div', { class: 'model-card-head' },
+          el('div', { class: 'model-card-ident' },
+            brandTile(modelBrand, 'lg'),
+            el('div', { class: 'node-body' },
+              el('div', { class: 'model-card-title', text: m.id, title: m.id }),
+              el('div', { class: 'model-card-sub' }, ...metaParts))),
+          statusBadge),
+        capsRow.childElementCount ? capsRow : null,
+        limitBar,
+        el('div', { class: 'model-card-actions' },
+          el('button', {
+            type: 'button',
+            class: 'ghost sm',
+            onclick: () => show(m),
+          }, icon('edit', 'ico-xs'), el('span', { text: admin ? t('models_edit_detail') : t('copy_id') + ' / Info' })),
+          canChat(m) && !m.disabled ? el('button', {
+            type: 'button',
+            class: 'primary sm',
+            onclick: () => navigate('/try', { type: 'try-model', model: m.id }),
+          }, icon('play', 'ico-xs'), el('span', { text: t('detail_try') })) : null));
+
+      grid.append(card);
     }
   }
 
@@ -115,11 +515,16 @@ export function render(root, state) {
     draw();
   });
 
-  root.append(el('div', { class: 'filters' }, filter), el('div', { class: 'tablewrap' }, table), dialog);
+  root.append(
+    el('div', { class: 'toolbar' },
+      el('div', { class: 'search-box' }, icon('search', 'ico-sm'), filter),
+      seg),
+    grid,
+    dialog);
   draw();
 
   if (openId) {
-    const m = (d.models || []).find((x) => x.id === openId);
+    const m = allModels.find((x) => x.id === openId);
     if (m) show(m);
   }
 }

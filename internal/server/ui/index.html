@@ -7,26 +7,135 @@
 <link rel="stylesheet" href="/ui/app.css">
 <link rel="icon" href="/ui/favicon.svg" type="image/svg+xml">
 </head>
-<body>
-<header class="top">
-  <a class="brand" href="/">modelmux</a>
-  <nav class="tabs" aria-label="pages">
-    <a href="/" data-path="/" data-key="nav_overview"></a>
-    <a href="/models" data-path="/models" data-key="nav_models"></a>
-    <a href="/backends" data-path="/backends" data-key="nav_backends"></a>
-    <a href="/routes" data-path="/routes" data-key="nav_routes"></a>
-    <a href="/try" data-path="/try" data-key="nav_try"></a>
-  </nav>
-  <div class="who">
-    <span id="version" class="mono dim"></span>
-    <select id="lang"></select>
-    <input id="key" type="password" autocomplete="off" spellcheck="false">
-    <button id="forget" type="button" class="ghost"></button>
-    <button id="theme" type="button" class="ghost"></button>
+<body class="app-body">
+<div class="app-shell">
+  <aside id="sidebar" class="sidebar" aria-label="navigation">
+    <div class="sidebar-head">
+      <a class="brand" href="/" data-path="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 23V9.5L16 17.5L25 9.5V23"/>
+            <circle cx="16" cy="23" r="1.8" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <span class="brand-name">modelmux</span>
+      </a>
+      <span id="version" class="ver-pill mono" hidden></span>
+    </div>
+
+    <nav class="sidebar-nav" aria-label="pages">
+      <div class="nav-group">
+        <div id="nav-group-gateway" class="nav-group-label"></div>
+        <a class="nav-item" href="/" data-path="/" data-key="nav_overview" data-icon="overview"></a>
+        <a class="nav-item" href="/connect" data-path="/connect" data-key="nav_connect" data-icon="connect" data-badge="format"></a>
+        <a class="nav-item" href="/models" data-path="/models" data-key="nav_models" data-icon="models" data-badge="models"></a>
+        <a class="nav-item" href="/backends" data-path="/backends" data-key="nav_backends" data-icon="backends" data-badge="backends"></a>
+        <a class="nav-item" href="/routes" data-path="/routes" data-key="nav_routes" data-icon="routes" data-badge="routes"></a>
+        <a class="nav-item" href="/analytics" data-path="/analytics" data-key="nav_analytics" data-icon="analytics"></a>
+        <a class="nav-item" href="/settings" data-path="/settings" data-key="nav_settings" data-icon="settings"></a>
+      </div>
+      <div class="nav-group">
+        <div id="nav-group-tools" class="nav-group-label"></div>
+        <a class="nav-item" href="/try" data-path="/try" data-key="nav_try" data-icon="try"></a>
+        <button id="nav-console" type="button" class="nav-item" data-icon="panelBottom" aria-pressed="false"></button>
+      </div>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div id="live-pill" class="live-pill" title="gateway status">
+        <span class="live-dot" aria-hidden="true"></span>
+        <div class="live-meta">
+          <span id="live-text"></span>
+          <span id="live-sub" class="live-sub"></span>
+        </div>
+      </div>
+
+      <button id="key-trigger" type="button" class="sidebar-key-btn"></button>
+
+      <div class="sidebar-tools">
+        <select id="lang" class="pill-select"></select>
+        <button id="theme" type="button" class="icon-btn" aria-label="toggle theme"></button>
+        <button id="sidebar-toggle" type="button" class="icon-btn" aria-label="collapse sidebar"></button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="mobile-menu" type="button" class="icon-btn sm mobile-menu-btn" aria-label="open menu"></button>
+        <div class="crumb">
+          <span class="crumb-root">modelmux</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span id="crumb-page" class="crumb-page"></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span id="pause-chip" class="pause-chip" hidden></span>
+        <button id="inflight-chip" type="button" class="inflight-chip" hidden></button>
+        <button id="format-chip" type="button" class="format-chip"></button>
+        <button id="ep-chip" type="button" class="ep-chip"></button>
+        <button id="connect-chip" type="button" class="connect-chip primary sm"></button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <div id="banner" class="banner" role="status" hidden></div>
+      <main id="view" class="view" tabindex="-1"></main>
+    </div>
+
+    <section id="console-drawer" class="console-drawer" data-open="false" data-h="default" aria-label="console">
+      <div id="console-resize" class="console-resize" aria-hidden="true"></div>
+      <div class="console-bar">
+        <div class="console-bar-left">
+          <button id="console-toggle" type="button" class="console-toggle" aria-expanded="false"></button>
+          <div id="dock-pills" class="dock-pills"></div>
+          <div id="console-tabs" class="console-tabs" role="tablist"></div>
+        </div>
+        <div class="console-bar-right">
+          <div id="dock-ticker" class="dock-ticker"></div>
+          <div id="console-size-group" class="console-size-group"></div>
+        </div>
+      </div>
+      <div id="console-subbar" class="console-subbar"></div>
+      <div class="console-body">
+        <div id="console-main" class="console-main"></div>
+        <aside id="console-inspector" class="console-inspector" hidden></aside>
+      </div>
+    </section>
   </div>
-</header>
-<div id="banner" class="banner" role="status" hidden></div>
-<main id="view" class="view" tabindex="-1"></main>
+</div>
+
+<div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+<dialog id="key-dialog" class="modal key-modal" aria-labelledby="key-dialog-title">
+  <div class="modal-head">
+    <strong id="key-dialog-title"></strong>
+    <button id="key-close" type="button" class="icon-btn" aria-label="close"></button>
+  </div>
+  <div class="modal-body">
+    <p id="key-help" class="form-note"></p>
+    <div class="key-input-row">
+      <input id="key" type="password" autocomplete="off" spellcheck="false">
+      <button id="key-eye" type="button" class="icon-btn" aria-label="toggle visibility"></button>
+    </div>
+    <div class="form-actions">
+      <button id="key-apply" type="button" class="primary"></button>
+      <button id="forget" type="button" class="ghost"></button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="connect-dialog" class="modal connect-modal" aria-labelledby="connect-dialog-title">
+  <div class="modal-head">
+    <strong id="connect-dialog-title"></strong>
+    <button id="connect-close" type="button" class="icon-btn" aria-label="close"></button>
+  </div>
+  <div id="connect-dialog-body" class="modal-body"></div>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script type="module" src="/ui/app.js"></script>
 </body>
 </html>
