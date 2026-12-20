@@ -7,7 +7,7 @@ modelmux nodes on your network, and API providers as a declared backup.
 Point any OpenAI client (Aetox included) at `http://<this-machine>:11435/v1`
 and it sees every model you can serve, under one address and one key per client.
 
-Status: 0.3.0. The Ollama path is exercised end to end on Windows against
+Status: 0.4.0. The Ollama path is exercised end to end on Windows against
 Ollama 0.33.2. The llama.cpp path — spawn, health, chat and the idle stop — is
 covered end to end against `cmd/fake-model`, a real process the tests build and
 start, and against a real `llama-server` when `MODELMUX_LLAMA_SERVER` and

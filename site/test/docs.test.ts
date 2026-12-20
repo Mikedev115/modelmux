@@ -180,8 +180,8 @@ describe("docs routes and metadata", () => {
     ]);
   });
 
-  it("reads the hub version 0.3.0 from internal/cli/cli.go", () => {
-    expect(VERSION).toBe("0.3.0");
+  it("reads the hub version 0.4.0 from internal/cli/cli.go", () => {
+    expect(VERSION).toBe("0.4.0");
   });
 
   it("ships a static 404 page linking both home pages", () => {

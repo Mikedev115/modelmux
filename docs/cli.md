@@ -222,7 +222,7 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 ```
 
 ```json
-{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.3.0"}, "backends": [], "models": []}}
+{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
 ```
 
 Text mode prints one line per backend and per model. Exit 1 with

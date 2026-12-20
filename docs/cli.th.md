@@ -176,7 +176,7 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 ```
 
 ```json
-{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.3.0"}, "backends": [], "models": []}}
+{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
 ```
 
 โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
