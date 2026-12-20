@@ -1,13 +1,18 @@
 # The local configuration holds this machine's paths and ports.
 /hub.json
+/*.metrics.jsonl
 
 # Build output.
 /*.exe
+/modelmux
 /dist/
 /bin/
 
 # A local run's output, when the hub is started by a script.
 /*.log
+
+# Local scratch and chat output folders.
+/code/
 
 # The website's dependencies and build output.
 site/node_modules/

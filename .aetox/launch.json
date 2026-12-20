@@ -1,0 +1,21 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hub",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./cmd/modelmux", "-config", "hub.json"],
+      "cwd": ".",
+      "port": 11435,
+      "readyTimeout": 120
+    },
+    {
+      "name": "ui-fixture",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./scripts/ui-fixture"],
+      "cwd": ".",
+      "port": 11436,
+      "readyTimeout": 180
+    }
+  ]
+}
