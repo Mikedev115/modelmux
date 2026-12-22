@@ -88,6 +88,25 @@ jobs:
           name: modelmux-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/modelmux-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
           if-no-files-found: error
+      - name: Build the Windows installer
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: ./installer/windows/build.ps1 -SkipBuild -Exe dist/modelmux-windows-amd64.exe -OutFile dist/modelmux-setup.exe
+      - uses: actions/upload-artifact@v4
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        with:
+          name: modelmux-setup
+          path: dist/modelmux-setup.exe
+          if-no-files-found: error
+      - name: Build the Linux installers
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: bash installer/linux/build.sh
+      - uses: actions/upload-artifact@v4
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        with:
+          name: modelmux-linux-installer
+          path: dist/linux/*
+          if-no-files-found: error
 
   release:
     name: release
@@ -102,7 +121,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum modelmux-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum modelmux-* modelmux_* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

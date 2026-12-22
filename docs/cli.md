@@ -73,7 +73,8 @@ Starts the hub and serves until Ctrl-C or a signal.
 modelmux [-config hub.json] [-addr host:port] [-version]
 ```
 
-`-addr` overrides `bind` for this run only; it is not written to the file. A
+`-addr` overrides `bind` for this run only; it is not written to the file, and
+a non-loopback address is refused while `auth_mode` is `none`. A
 positional argument is refused rather than ignored, so
 `modelmux -config hub.json backends list` cannot silently start a hub instead
 of editing one.
@@ -143,6 +144,24 @@ modelmux doctor [-config hub.json] [-probe] [-json]
   reported, not counted as a failure, because the rest of the hub still starts.
 - Unhealthy prints the report and exits 1 with `"code": "unhealthy"`.
 
+### `modelmux path`
+
+```
+modelmux path add|remove [folder] [-json]
+```
+
+Windows only: puts the folder this `modelmux.exe` lives in (or the folder
+named) on or off the **user** PATH. It writes `HKCU\Environment\Path`
+straight through the registry as `REG_EXPAND_SZ` without expanding `%VARS%`,
+then tells running programs the environment changed. No elevation, and the
+machine PATH is never touched. The Windows installer runs `path add` after
+copying the files and the uninstaller runs `path remove` before deleting
+them; someone who unpacked a zip can run it by hand. A folder already on PATH
+is moved to the end once instead of being duplicated.
+
+On other platforms it exits 1 with a message: the Linux `.deb` puts `modelmux`
+in `/usr/bin`.
+
 ### `modelmux backends`
 
 ```
@@ -184,15 +203,26 @@ environment key, not the account's reachability.
 
 ```
 modelmux keys list [-config hub.json] [-json]
-modelmux keys add -name N -env ENV [-scope a,b] [-rpm N] [-daily N] [-config hub.json] [-json]
+modelmux keys add -name N -env ENV [-scope a,b] [-rpm N] [-daily N] [-tpm N] [-daily-tokens N] [-monthly-usd X] [-config hub.json] [-json]
 modelmux keys rm -name N [-config hub.json] [-json]
 ```
 
 `-scope` is a comma list of `local`, `remote`, `admin`, backend names, or
 `model:<glob>` patterns (`*` inside one `/` segment, `**` across them); empty
-is local only. `-rpm` caps chat requests a minute and `-daily` caps requests a
-day to backends off this machine; 0 is no cap. Adding the same name replaces
-that key, which is how a rotation is written down.
+is local only. `-rpm` caps chat requests a minute, `-daily` caps requests a
+day to backends off this machine, `-tpm` caps tokens a minute,
+`-daily-tokens` caps tokens per local calendar day, and `-monthly-usd` caps
+USD spend per local calendar month; 0 is no cap for each. A negative `-tpm`
+or `-daily-tokens`, or a negative/non-finite `-monthly-usd`, is refused as a
+usage error. Adding the same name replaces that key, which is how a rotation
+is written down.
+
+`keys list` prints `tpm=`, `daily_tokens=` and `monthly_usd=` after the other
+fields only when they are greater than zero:
+
+```
+capped  env=CAPPED_TOKEN  scope=local  rpm=10  daily=20  tpm=120000  daily_tokens=2500000  monthly_usd=12.5
+```
 
 Keys are read from the environment when the hub starts, so these commands edit
 the file and report `restart_required` when a hub is answering. The token value
@@ -290,4 +320,5 @@ go test ./...
 ```
 
 Release binaries are built for five targets by `.github/workflows/build.yml`
-and attached to a `v*` tag with `SHA256SUMS.txt`.
+and attached to a `v*` tag with `SHA256SUMS.txt`, together with the Windows
+and Linux installers — see [`docs/install.md`](install.md).

@@ -60,6 +60,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return runModels(rest, stdout, stderr)
 		case "doctor":
 			return runDoctor(rest, stdout, stderr)
+		case "path":
+			return runPath(rest, stdout, stderr)
 		case "version":
 			fmt.Fprintln(stdout, "modelmux", Version)
 			return exitOK
@@ -92,6 +94,7 @@ usage:
   modelmux status              what the running hub serves right now
   modelmux models              the model ids a client sees
   modelmux doctor              can this machine serve this configuration?
+  modelmux path add|remove     put this modelmux folder on/off the user PATH (Windows)
   modelmux version             print the version
   modelmux help                print this text
 

@@ -1,0 +1,14 @@
+Package: modelmux
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @SIZE@
+Maintainer: modelmux contributors <Mikedev115@users.noreply.github.com>
+Homepage: https://github.com/Mikedev115/modelmux
+Description: one OpenAI-shaped endpoint in front of every model server
+ modelmux is a single endpoint in front of Ollama, llama-server processes it
+ starts and stops itself, other modelmux nodes, and API providers as a
+ declared backup. It answers /v1/models, /v1/chat/completions,
+ /v1/embeddings, /v1/rerank and /v1/responses, serves a small web UI at /,
+ and ships a CLI for configuration.
