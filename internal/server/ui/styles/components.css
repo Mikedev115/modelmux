@@ -248,6 +248,7 @@ button:disabled {
 .chip.ok { border-color: var(--ok-line); color: var(--ok); background: var(--ok-soft); }
 .chip.remote { border-color: var(--warn-line); color: var(--warn); background: var(--warn-soft); }
 .chip.bad { border-color: var(--bad-line); color: var(--bad); background: var(--bad-soft); }
+.chip.warn { border-color: var(--warn-line); color: var(--warn); background: var(--warn-soft); }
 .chip.info { border-color: var(--info-line); color: var(--info); background: var(--info-soft); }
 .chip.solid { background: var(--control); color: var(--ink); border-color: var(--line-strong); }
 
@@ -262,6 +263,7 @@ button:disabled {
 .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok-line); }
 .dot.warn { background: var(--warn); }
 .dot.bad { background: var(--bad); }
+.chip .spin { width: 9px; height: 9px; border-width: 1.5px; }
 
 .bar {
   display: block;
@@ -279,6 +281,74 @@ button:disabled {
 .bar::-webkit-meter-suboptimum-value,
 .bar::-webkit-meter-even-less-good-value { background: var(--ink); border-radius: 999px; }
 .bar::-moz-meter-bar { background: var(--ink); border-radius: 999px; }
+
+/* ---- Model load progress and reasons ------------------------------------- */
+
+.load-slot {
+  padding: 10px 12px;
+  border: 1px solid var(--info-line);
+  border-radius: 10px;
+  background: var(--info-soft);
+  min-width: 0;
+}
+.load-slot[hidden] { display: none; }
+.load-slot.is-waiting { border-color: var(--warn-line); background: var(--warn-soft); }
+.load-slot.is-stopping { border-color: var(--line); background: var(--well); }
+.load-slot.is-failed { border-color: var(--bad-line); background: var(--bad-soft); }
+.load-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.load-num { color: var(--ink); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.load-reason { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink); }
+.load-detail {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.load-progress {
+  --fill: var(--info);
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin-top: 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--control);
+  overflow: hidden;
+}
+.is-waiting .load-progress { --fill: var(--warn); }
+.is-stopping .load-progress { --fill: var(--dim); }
+.load-progress::-webkit-progress-bar { background: transparent; }
+.load-progress::-webkit-progress-value {
+  background: var(--fill);
+  border-radius: 999px;
+  transition: inline-size 600ms ease;
+}
+.load-progress::-moz-progress-bar { background: var(--fill); border-radius: 999px; }
+/* No fraction from the server: a band sweeps, and no number is invented. */
+.load-progress:indeterminate {
+  background-image: linear-gradient(90deg, transparent, var(--fill), transparent);
+  background-size: 45% 100%;
+  background-repeat: no-repeat;
+  animation: load-sweep 1.4s ease-in-out infinite;
+}
+.load-progress:indeterminate::-moz-progress-bar { background: transparent; }
+
+@keyframes load-sweep {
+  from { background-position: -80% 0; }
+  to { background-position: 180% 0; }
+}
 
 /* ---- Toggle Switch ------------------------------------------------------ */
 

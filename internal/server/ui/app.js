@@ -1,4 +1,4 @@
-import { api, copyText, el, fmtUptime, modelsOn, parseMetrics, setKey, state, toast } from '/ui/lib.js';
+import { api, copyText, el, fmtUptime, parseMetrics, setKey, state, toast } from '/ui/lib.js';
 import { getLang, locales, pageTitle, setLang, t } from '/ui/i18n.js';
 import { icon } from '/ui/icons.js';
 import {
@@ -10,6 +10,7 @@ import {
   syncConsole,
   toggleConsole,
 } from '/ui/console.js';
+import { anyActive, backendOnline, patchStatus } from '/ui/status.js';
 import { render as overview } from '/ui/views/overview.js';
 import { buildClientSnippet, render as connectPage } from '/ui/views/connect.js';
 import { render as models } from '/ui/views/models.js';
@@ -171,7 +172,7 @@ function renderNavBadges() {
       badge.hidden = false;
     } else if (kind === 'backends') {
       const list = d.backends || [];
-      const online = list.filter((b) => modelsOn(d, b.name).length > 0).length;
+      const online = list.filter(backendOnline).length;
       badge.textContent = online + '/' + list.length;
       badge.hidden = false;
     } else if (kind === 'routes') {
@@ -456,8 +457,10 @@ function snapshot() {
   if (!d) return '';
   return JSON.stringify({
     machine: { version: d.machine.version, hostname: d.machine.hostname, os: d.machine.os, arch: d.machine.arch },
-    models: d.models,
-    backends: d.backends,
+    // A load in progress is patched in place; rebuilding the page for each
+    // step would restart every animation and close what is open.
+    models: (d.models || []).map((m) => ({ ...m, status: undefined })),
+    backends: (d.backends || []).map((b) => ({ ...b, problem: b.problem && b.problem.code })),
     routes: d.routes,
     conflicts: d.conflicts,
     admin: Boolean(d.admin),
@@ -486,6 +489,35 @@ function busyInView() {
   return Boolean(a) && view.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName);
 }
 
+// watchLoads polls the state alone, and faster, while a model is on its way in
+// or out: a bar that moves every three seconds looks stuck.
+let watchTimer = null;
+let watchUntil = 0;
+
+function watchLoads() {
+  if (watchTimer || document.hidden) return;
+  if (!anyActive(state.data) && Date.now() > watchUntil) return;
+  watchTimer = setTimeout(async () => {
+    let settled = false;
+    try {
+      const sentKey = state.key;
+      const res = await api('/hub/v1/state');
+      if (res.ok && sentKey === state.key && state.data) {
+        const loadedIds = (d) => (d.models || []).filter((m) => m.loaded).map((m) => m.id).join('\n');
+        const before = loadedIds(state.data);
+        state.data = await res.json();
+        settled = loadedIds(state.data) !== before;
+        patchStatus();
+      }
+    } catch (err) {
+      // The regular poll reports a hub that stopped answering.
+    }
+    watchTimer = null;
+    if (settled) tick(false);
+    else watchLoads();
+  }, 700);
+}
+
 async function tick(forceAnimate) {
   if (document.hidden) return;
   try {
@@ -497,6 +529,8 @@ async function tick(forceAnimate) {
   const json = snapshot();
   const pathChanged = location.pathname !== drawnPath;
   const changed = json !== lastJSON || pathChanged || Boolean(state.error) !== Boolean(banner.dataset.shown) || state.keyRequired !== Boolean(banner.dataset.keyreq);
+  patchStatus();
+  watchLoads();
   if (!changed) {
     patchUptime();
     return;
@@ -712,6 +746,10 @@ window.addEventListener('modelmux:refresh', () => {
   bumpConsole();
 });
 window.addEventListener('modelmux:console-bump', bumpConsole);
+window.addEventListener('modelmux:watch', () => {
+  watchUntil = Date.now() + 5000;
+  watchLoads();
+});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     tick(false);

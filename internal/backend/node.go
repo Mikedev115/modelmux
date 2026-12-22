@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Mikedev115/modelmux/internal/config"
@@ -41,31 +40,28 @@ type Node struct {
 	token string
 
 	client *http.Client
-	ttl    time.Duration
-
-	mu      sync.Mutex
-	cached  []ModelInfo
-	fetched time.Time
+	models *shelf[ModelInfo]
 }
 
 // NewNode builds the client for one node. token is the bearer sent to both
 // routes; an empty token means the node asks for none.
 func NewNode(name, baseURL, token string) *Node {
-	return &Node{
+	n := &Node{
 		name:   name,
 		base:   baseURL,
 		token:  token,
-		client: &http.Client{},
-		ttl:    5 * time.Second,
+		client: &http.Client{Transport: upstreamTransport},
 	}
+	n.models = &shelf[ModelInfo]{ttl: 5 * time.Second, fetch: n.fetchModels}
+	return n
 }
 
 func (n *Node) Name() string { return n.name }
 
-func (n *Node) Models(ctx context.Context) ([]ModelInfo, error) { return n.list(ctx) }
+func (n *Node) Models(ctx context.Context) ([]ModelInfo, error) { return n.models.get(ctx) }
 
 func (n *Node) Has(ctx context.Context, id string) (bool, error) {
-	list, err := n.list(ctx)
+	list, err := n.models.get(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -153,27 +149,13 @@ func (n *Node) authorize(req *http.Request) {
 	}
 }
 
-func (n *Node) list(ctx context.Context) ([]ModelInfo, error) {
-	n.mu.Lock()
-	if n.cached != nil && time.Since(n.fetched) < n.ttl {
-		out := append([]ModelInfo(nil), n.cached...)
-		n.mu.Unlock()
-		return out, nil
-	}
-	n.mu.Unlock()
-
+func (n *Node) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 	list, err := n.state(ctx)
 	if err != nil {
 		// A node older than the state route still lists its models the
 		// OpenAI way; the facts beyond the id are simply missing.
-		list, err = n.models(ctx)
-		if err != nil {
-			return nil, err
-		}
+		return n.openAIModels(ctx)
 	}
-	n.mu.Lock()
-	n.cached, n.fetched = list, time.Now()
-	n.mu.Unlock()
 	return list, nil
 }
 
@@ -238,7 +220,7 @@ func (n *Node) state(ctx context.Context) ([]ModelInfo, error) {
 	return list, nil
 }
 
-func (n *Node) models(ctx context.Context) ([]ModelInfo, error) {
+func (n *Node) openAIModels(ctx context.Context) ([]ModelInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, n.base+"/v1/models", nil)
 	if err != nil {
 		return nil, err

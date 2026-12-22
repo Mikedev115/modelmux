@@ -28,20 +28,22 @@ type Ollama struct {
 	// nothing does. hub.Build installs it before the backend serves.
 	filters FilterFor
 
-	mu      sync.Mutex
-	tags    []ollamaTag
-	fetched time.Time
-	shows   map[string]ollamaShow
+	tags *shelf[ollamaTag]
+
+	mu    sync.Mutex
+	shows map[string]ollamaShow
 }
 
 // NewOllama fronts the Ollama server at base.
 func NewOllama(name, base string) *Ollama {
-	return &Ollama{
+	o := &Ollama{
 		name:   name,
 		base:   strings.TrimRight(base, "/"),
-		client: &http.Client{},
+		client: &http.Client{Transport: upstreamTransport},
 		shows:  map[string]ollamaShow{},
 	}
+	o.tags = &shelf[ollamaTag]{ttl: ollamaTagsTTL, fetch: o.fetchTags}
+	return o
 }
 
 func (o *Ollama) Name() string { return o.name }
@@ -87,9 +89,16 @@ type ollamaPS struct {
 
 // Models lists what Ollama holds, with the facts /hub/v1/state reports.
 func (o *Ollama) Models(ctx context.Context) ([]ModelInfo, error) {
-	tags, err := o.listTags(ctx, false)
+	tags, err := o.tags.get(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// What is loaded and how long each context is are extras: a server that has
+	// gone quiet since it listed its models must not hold the list back.
+	ctx, cancel := context.WithTimeout(ctx, shelfPatience)
+	defer cancel()
+	if o.tags.isDown() {
+		cancel()
 	}
 	loaded := map[string]bool{}
 	var ps ollamaPS
@@ -121,7 +130,7 @@ func (o *Ollama) Models(ctx context.Context) ([]ModelInfo, error) {
 }
 
 func (o *Ollama) Has(ctx context.Context, id string) (bool, error) {
-	tags, err := o.listTags(ctx, false)
+	tags, err := o.tags.get(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -309,23 +318,11 @@ func (o *Ollama) postBody(ctx context.Context, path string, body []byte) (*http.
 	return o.client.Do(req)
 }
 
-func (o *Ollama) listTags(ctx context.Context, force bool) ([]ollamaTag, error) {
-	o.mu.Lock()
-	if !force && len(o.tags) > 0 && time.Since(o.fetched) < ollamaTagsTTL {
-		tags := o.tags
-		o.mu.Unlock()
-		return tags, nil
-	}
-	o.mu.Unlock()
-
+func (o *Ollama) fetchTags(ctx context.Context) ([]ollamaTag, error) {
 	var resp ollamaTags
 	if err := o.do(ctx, http.MethodGet, "/api/tags", nil, &resp); err != nil {
 		return nil, err
 	}
-	o.mu.Lock()
-	o.tags = resp.Models
-	o.fetched = time.Now()
-	o.mu.Unlock()
 	return resp.Models, nil
 }
 

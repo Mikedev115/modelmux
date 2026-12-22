@@ -446,6 +446,18 @@ what the route is for, not a bug to work around.
   answered `503` with `"code":"paused"` and a message naming
   `POST /hub/v1/resume`. `/hub/v1/state` reports `"paused": true|false` either
   way.
+- `/hub/v1/state` says what each model and backend is doing. A model carries
+  `status` while it is not simply idle or loaded: `phase` is `waiting` (for
+  memory another model holds), `loading`, `stopping` or `failed`, with
+  `elapsed_ms`, `last_load_ms`, and `progress` (0–1) only when the model server
+  reports one; stock `llama-server` does not. A failed model carries `code`:
+  `port_busy`, `no_memory`, `exited`, `crashed`, `timeout` or `start_failed`;
+  the next request for it tries again. A backend carries `online` and, when it
+  is not, `problem.code`: `timeout`, `refused`, `dns`, `unauthorized` or
+  `error`. The error text itself, `detail`, is sent to an admin only.
+- A backend that does not answer delays a request for another backend's model by
+  at most 3 s the first time and 250 ms after that; most requests do not wait at
+  all, and the backend is used again as soon as it answers.
 - `GET /hub/v1/events` is the state route as SSE: one `event: state` frame with
   the same JSON on connect, then a frame only when that JSON changes (compared
   by SHA-256), and a `: ping` comment every 15 s so a proxy does not close an

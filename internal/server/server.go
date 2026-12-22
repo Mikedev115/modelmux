@@ -774,7 +774,27 @@ type backendState struct {
 	Remote   bool   `json:"remote"`
 	BudgetMB int    `json:"budget_mb,omitempty"`
 	UsedMB   int    `json:"used_mb,omitempty"`
+	// Online says the backend answered for its models just now, which an empty
+	// model list cannot: a server with nothing installed is still there.
+	Online  bool            `json:"online"`
+	Problem *backendProblem `json:"problem,omitempty"`
 }
+
+// backendProblem is why a backend is offline. Detail is the error itself and
+// goes to an admin only: it names addresses.
+type backendProblem struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// backendError is one backend's failure to list its models.
+type backendError struct {
+	name string
+	err  error
+}
+
+func (e *backendError) Error() string { return e.name + ": " + e.err.Error() }
+func (e *backendError) Unwrap() error { return e.err }
 
 type modelState struct {
 	ID string `json:"id"`
@@ -787,6 +807,9 @@ type modelState struct {
 	SizeBytes     int64    `json:"size_bytes,omitempty"`
 	Loaded        bool     `json:"loaded"`
 	Capabilities  []string `json:"capabilities,omitempty"`
+	// Status is set while the model is loading, waiting or stopping, and after
+	// a start that failed; its detail goes to an admin only.
+	Status *backend.ModelStatus `json:"status,omitempty"`
 	// Meta is what hub.json declares for this model, so the owner's page can
 	// group and label models without a second lookup.
 	Meta       map[string]string    `json:"meta,omitempty"`
@@ -847,9 +870,24 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 	declared, prefixes := s.declaredModels()
 	hostname, _ := os.Hostname()
 	bl := s.backendList()
+	admin := s.isAdmin(r)
+	failed := map[string]error{}
+	for _, err := range errs {
+		var be *backendError
+		if errors.As(err, &be) {
+			failed[be.name] = be.err
+		}
+	}
 	backends := make([]backendState, 0, len(bl))
 	for _, b := range bl {
-		bs := backendState{Name: b.Name(), Remote: backend.IsRemote(b)}
+		bs := backendState{Name: b.Name(), Remote: backend.IsRemote(b), Online: true}
+		if err := failed[b.Name()]; err != nil {
+			bs.Online = false
+			bs.Problem = &backendProblem{Code: backend.Unreachable(err)}
+			if admin {
+				bs.Problem.Detail = err.Error()
+			}
+		}
 		if bud, ok := b.(backend.Budgeter); ok {
 			bs.UsedMB, bs.BudgetMB = bud.Budget()
 		}
@@ -892,7 +930,7 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 		Backends:        backends,
 		Routes:          s.routeList(),
 		Conflicts:       conflicts,
-		Admin:           s.isAdmin(r),
+		Admin:           admin,
 		Paused:          s.paused.Load(),
 		APIFormat:       apiFmt,
 		AuthMode:        authMode,
@@ -914,6 +952,10 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 			SizeBytes:     m.SizeBytes,
 			Loaded:        m.Loaded,
 			Capabilities:  m.Capabilities,
+			Status:        m.Status,
+		}
+		if ms.Status != nil && !admin {
+			ms.Status.Detail = ""
 		}
 		if d, ok := declared[strings.TrimPrefix(m.ID, prefixes[m.Backend])]; ok {
 			ms.Meta = d.meta
@@ -2103,10 +2145,21 @@ func (s *Server) allModels(ctx context.Context) ([]backend.ModelInfo, []modelCon
 	var conflicts []modelConflict
 	var errs []error
 	seen := map[string]string{}
-	for _, b := range s.backendList() {
-		list, err := b.Models(ctx)
+	backends := s.backendList()
+	lists := make([][]backend.ModelInfo, len(backends))
+	failed := make([]error, len(backends))
+	// Asked all at once: two servers that are switched off should cost one
+	// wait, not two. The answers are read in configuration order, which is
+	// what decides who keeps a shared id.
+	var wg sync.WaitGroup
+	for i, b := range backends {
+		wg.Go(func() { lists[i], failed[i] = b.Models(ctx) })
+	}
+	wg.Wait()
+	for i, b := range backends {
+		list, err := lists[i], failed[i]
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", b.Name(), err))
+			errs = append(errs, &backendError{name: b.Name(), err: err})
 			continue
 		}
 		for _, m := range list {

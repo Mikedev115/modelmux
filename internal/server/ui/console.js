@@ -17,6 +17,7 @@ import {
 } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
 import { icon, kindIcon } from '/ui/icons.js';
+import { isActive, loadSlot } from '/ui/status.js';
 
 const STORE_OPEN = 'modelmux.console.open';
 const STORE_TAB = 'modelmux.console.tab';
@@ -868,9 +869,13 @@ function renderInflightTab() {
       el('span', { text: t('con_sec_loaded') }),
       el('span', { class: 'mono', text: String(loaded.length) })));
 
-  if (!loaded.length) {
+  const moving = ((state.data && state.data.models) || []).filter(isActive);
+  for (const m of moving) {
+    sec2.append(el('div', { class: 'console-load' }, el('span', { class: 'mono', text: m.id }), loadSlot(m.id)));
+  }
+  if (!loaded.length && !moving.length) {
     sec2.append(el('div', { class: 'console-empty', text: t('con_empty_loaded') }));
-  } else {
+  } else if (loaded.length) {
     const tbody = el('tbody');
     for (const r of loaded) {
       const unloadBtn = admin ? el('button', { type: 'button', class: 'sm ghost' },

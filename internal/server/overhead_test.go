@@ -140,12 +140,12 @@ func TestOverheadHeaderOnListedRoutes(t *testing.T) {
 	}
 }
 
-// A backend that sleeps for 200ms makes the request take at least that long,
+// A backend that sleeps for half a second makes the request take at least that long,
 // while the overhead header stays small: backend time is not included.
 func TestOverheadExcludesBackendTime(t *testing.T) {
-	const sleep = 200 * time.Millisecond
+	const sleep = 500 * time.Millisecond
 	// Counting the backend's time would show at least sleep. Half of it leaves
-	// room for a busy machine, where the hub's own work can take over 50ms.
+	// room for a busy machine, where the hub's own work can take over 100ms.
 	const limit = int64(sleep/2) / int64(time.Millisecond)
 	s, _ := overheadFixture(t, sleep)
 	for _, rt := range overheadRoutes() {

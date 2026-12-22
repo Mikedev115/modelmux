@@ -10,6 +10,7 @@ import {
   toast,
 } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
+import { loadSlot, modelChip } from '/ui/status.js';
 import { brandTile, icon, inferBrand } from '/ui/icons.js';
 
 let filterText = '';
@@ -156,7 +157,7 @@ export function render(root, state) {
       el('dt', { text: t('detail_size') }), el('dd', { text: fmtBytes(m.size_bytes) }),
       el('dt', { text: t('detail_state') }), el('dd', {},
         el('div', { class: 'chips' },
-          el('span', { class: 'chip' + (m.loaded ? ' ok' : ''), text: m.loaded ? t('state_loaded') : t('state_idle') }),
+          modelChip(m),
           m.disabled ? el('span', { class: 'chip bad', text: t('models_status_disabled') }) : el('span', { class: 'chip ok', text: t('models_status_enabled') }))),
     ];
     if (m.capabilities && m.capabilities.length) {
@@ -602,7 +603,7 @@ export function render(root, state) {
 
       const statusBadge = m.disabled
         ? el('span', { class: 'chip bad', text: t('models_status_disabled') })
-        : el('span', { class: 'chip' + (m.loaded ? ' ok' : ''), text: m.loaded ? t('state_loaded') : t('state_idle') });
+        : modelChip(m);
 
       const card = el('article', { class: 'model-card' + (m.disabled ? ' is-disabled' : ''), 'data-id': m.id },
         el('div', { class: 'model-card-head' },
@@ -612,6 +613,7 @@ export function render(root, state) {
               el('div', { class: 'model-card-title', text: m.id, title: m.id }),
               el('div', { class: 'model-card-sub' }, ...metaParts))),
           statusBadge),
+        loadSlot(m.id),
         capsRow.childElementCount ? capsRow : null,
         limitBar,
         el('div', { class: 'model-card-actions' },

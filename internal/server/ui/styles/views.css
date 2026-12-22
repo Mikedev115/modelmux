@@ -420,9 +420,11 @@ tbody tr[data-id]:hover .row-chev { opacity: 1; transform: translateX(2px); }
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  /* A long badge moves under the name instead of squeezing it to a letter. */
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
-.backend-ident { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.backend-ident { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1 1 150px; }
 .backend-ident h3 { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; }
 .backend-sub { font-size: 12px; color: var(--dim); margin-top: 2px; }
 
@@ -696,6 +698,7 @@ tbody tr[data-id]:hover .row-chev { opacity: 1; transform: translateX(2px); }
   color: var(--ink);
 }
 .answer.empty { color: var(--dim); font-family: var(--sans); }
+.studio-foot .load-slot { flex: 1 1 100%; }
 .studio-foot {
   display: flex;
   align-items: center;

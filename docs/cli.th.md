@@ -202,7 +202,7 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 {"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
 ```
 
-โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
+โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล พร้อม `offline (refused)`, `loading 40%` หรือ `failed (port_busy)` ตามสถานะจริง exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
 
 ### `modelmux models`
 

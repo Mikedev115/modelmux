@@ -36,6 +36,9 @@ type ModelInfo struct {
 	// pick a chat model without sending a request and reading the refusal.
 	// An empty list means the backend did not say.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Status is set while a model is on its way in or out, or after a start
+	// that failed. Only a backend that runs its own processes knows it.
+	Status *ModelStatus `json:"status,omitempty"`
 }
 
 // Capabilities a model may report. "vision" rides along with "chat": a

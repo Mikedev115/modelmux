@@ -10,6 +10,7 @@ import {
 } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
 import { brandTile, icon, inferBrand } from '/ui/icons.js';
+import { backendChip, backendReason } from '/ui/status.js';
 
 const KINDS = ['ollama', 'llamacpp', 'node', 'anthropic', 'google', 'openai'];
 
@@ -1637,14 +1638,11 @@ export function render(root, pageState) {
 
     const live = name ? liveByName.get(name) : null;
     const models = name ? modelsOn(d, name) : [];
-    const online = Boolean(live && models.length > 0);
     const configured = Boolean(entry);
 
     const statusBadge = !configured
       ? el('span', { class: 'chip', text: t('b_status_not_configured') })
-      : (online
-        ? el('span', { class: 'chip ok' }, el('span', { class: 'dot ok' }), el('span', { text: t('b_status_online', String(models.length)) }))
-        : el('span', { class: 'chip bad' }, el('span', { class: 'dot bad' }), el('span', { text: t('b_status_offline') })));
+      : backendChip(live, models.length);
 
     const subText = spec
       ? (spec.base_url || spec.binary || item.defaultURL)
@@ -1658,7 +1656,8 @@ export function render(root, pageState) {
             el('h3', { text: item.title }),
             el('div', { class: 'backend-sub mono', text: subText, title: subText }))),
         statusBadge),
-      el('p', { class: 'backend-desc', text: item.desc }));
+      el('p', { class: 'backend-desc', text: item.desc }),
+      configured ? backendReason(live, kind) : null);
 
     if (live && live.budget_mb) {
       card.append(
@@ -1732,6 +1731,11 @@ export function render(root, pageState) {
 
   // ---- Section 2: External & Custom Providers -----------------------------
   const externalList = liveBackends.filter((b) => !claimedLocalNames.has(b.name));
+  // An entry the hub could not start is in the file and not in the state. Left
+  // out, it could be neither explained nor edited from here.
+  for (const name of specs.keys()) {
+    if (!liveByName.has(name) && !claimedLocalNames.has(name)) externalList.push({ name, notStarted: true });
+  }
   const extSection = el('section', { class: 'backends-section' },
     el('div', { class: 'section-bar' },
       el('div', {},
@@ -1758,12 +1762,9 @@ export function render(root, pageState) {
       const models = modelsOn(d, b.name);
       const kind = kinds.get(b.name) || '';
       const spec = specs.get(b.name) || null;
-      const online = models.length > 0;
       const brand = inferBrand(b.name, kind, b.remote);
 
-      const statusBadge = online
-        ? el('span', { class: 'chip ok' }, el('span', { class: 'dot ok' }), el('span', { text: t('b_status_online', String(models.length)) }))
-        : el('span', { class: 'chip bad' }, el('span', { class: 'dot bad' }), el('span', { text: t('b_status_offline') }));
+      const statusBadge = backendChip(b, models.length);
 
       const chips = el('div', { class: 'chips' },
         kind ? el('span', { class: 'chip solid', text: kindLabel(kind) }) : null,
@@ -1779,7 +1780,8 @@ export function render(root, pageState) {
               el('h3', { text: b.name, title: b.name }),
               el('div', { class: 'backend-sub mono', text: (spec && spec.base_url) || (kind ? kindLabel(kind) : ''), title: (spec && spec.base_url) || '' }))),
           statusBadge),
-        chips);
+        chips,
+        backendReason(b.notStarted ? null : b, kind));
 
       if (b.budget_mb) {
         card.append(

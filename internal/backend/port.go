@@ -25,7 +25,7 @@ func checkPortFree(port int) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("port %d is held by another program; stop that program or give the model another port (%w)", port, err)
+	return fmt.Errorf("port %d is %w; stop that program or give the model another port (%w)", port, errPortHeld, err)
 }
 
 func tryPort(addr string) error {

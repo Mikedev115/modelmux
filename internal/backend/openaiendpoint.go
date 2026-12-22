@@ -41,11 +41,9 @@ type OpenAIEndpoint struct {
 	caps     []string
 
 	client *http.Client
-	ttl    time.Duration
+	models *shelf[ModelInfo]
 
-	mu      sync.Mutex
-	cached  []ModelInfo
-	fetched time.Time
+	mu sync.Mutex // guards declared and caps
 }
 
 // SetModels pins this endpoint to a declared list of model ids instead of
@@ -54,7 +52,6 @@ type OpenAIEndpoint struct {
 func (o *OpenAIEndpoint) SetModels(models []string) {
 	o.mu.Lock()
 	o.declared = append([]string(nil), models...)
-	o.cached = nil
 	o.mu.Unlock()
 }
 
@@ -65,7 +62,6 @@ func (o *OpenAIEndpoint) SetModels(models []string) {
 func (o *OpenAIEndpoint) SetCapabilities(caps []string) {
 	o.mu.Lock()
 	o.caps = append([]string(nil), caps...)
-	o.cached = nil
 	o.mu.Unlock()
 }
 
@@ -81,13 +77,14 @@ func (o *OpenAIEndpoint) capabilities() []string {
 // baseURL is the API root including the version (".../v1"); token is the
 // bearer sent when non-empty.
 func NewOpenAIEndpoint(name, baseURL, token string) *OpenAIEndpoint {
-	return &OpenAIEndpoint{
+	o := &OpenAIEndpoint{
 		name:   name,
 		base:   strings.TrimRight(baseURL, "/"),
 		token:  token,
-		client: &http.Client{},
-		ttl:    5 * time.Second,
+		client: &http.Client{Transport: upstreamTransport},
 	}
+	o.models = &shelf[ModelInfo]{ttl: 5 * time.Second, fetch: o.fetchModels}
+	return o
 }
 
 func (o *OpenAIEndpoint) Name() string { return o.name }
@@ -246,25 +243,20 @@ func (o *OpenAIEndpoint) list(ctx context.Context) ([]ModelInfo, error) {
 		o.mu.Unlock()
 		return out, nil
 	}
-	if o.cached != nil && time.Since(o.fetched) < o.ttl {
-		out := append([]ModelInfo(nil), o.cached...)
-		o.mu.Unlock()
-		return out, nil
-	}
 	o.mu.Unlock()
 
-	list, err := o.fetchModels(ctx)
+	list, err := o.models.get(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// Written on the way out rather than remembered with the list, so what the
+	// operator declares applies to a list that was fetched before it.
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	for i := range list {
 		list[i].Capabilities = o.capabilities()
 	}
-	o.cached, o.fetched = list, time.Now()
-	out := append([]ModelInfo(nil), list...)
-	o.mu.Unlock()
-	return out, nil
+	return list, nil
 }
 
 func (o *OpenAIEndpoint) fetchModels(ctx context.Context) ([]ModelInfo, error) {

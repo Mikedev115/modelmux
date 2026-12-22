@@ -115,7 +115,7 @@ func (b *LlamaCPP) Models(ctx context.Context) ([]ModelInfo, error) {
 			size = st.Size()
 		}
 		e.mu.Lock()
-		loaded := e.proc != nil
+		loaded, status := e.proc != nil, e.statusLocked()
 		e.mu.Unlock()
 		out = append(out, ModelInfo{
 			ID:            e.id,
@@ -124,6 +124,7 @@ func (b *LlamaCPP) Models(ctx context.Context) ([]ModelInfo, error) {
 			SizeBytes:     size,
 			Loaded:        loaded,
 			Capabilities:  e.capabilities(),
+			Status:        status,
 		})
 	}
 	return out, nil
@@ -323,6 +324,14 @@ type entry struct {
 	inflight int
 	lastUsed time.Time
 	timer    *time.Timer
+	// What statusLocked reports: the phase under way and since when, how long
+	// the last load took, and why the last start failed.
+	phase      string
+	phaseAt    time.Time
+	progress   *float64
+	lastLoad   time.Duration
+	failCode   string
+	failDetail string
 }
 
 func newEntry(b *LlamaCPP, m config.LlamaModel) *entry {
@@ -378,11 +387,15 @@ func (e *entry) acquire(ctx context.Context) error {
 			return nil
 		}
 		e.starting = make(chan struct{})
+		e.enterLocked(phaseWaiting)
 		e.mu.Unlock()
 
 		err := e.b.makeRoom(ctx, e)
 		var p Process
 		if err == nil {
+			e.mu.Lock()
+			e.enterLocked(phaseLoading)
+			e.mu.Unlock()
 			p, err = e.startProcess()
 		}
 
@@ -397,6 +410,7 @@ func (e *entry) acquire(ctx context.Context) error {
 			e.lastUsed = time.Now()
 			go e.watch(p)
 		}
+		e.startedLocked(err)
 		close(e.starting)
 		e.starting = nil
 		e.mu.Unlock()
@@ -430,6 +444,7 @@ func (e *entry) watch(p Process) {
 func (e *entry) crashedLocked() {
 	slog.Warn("llama-server exited on its own; the next request starts it again",
 		"backend", e.b.name, "model", e.id, "last_output", lastLine(e.proc.Tail()))
+	e.failCode, e.failDetail = "crashed", "llama-server exited on its own: "+lastLine(e.proc.Tail())
 	e.proc = nil
 	e.cancelTimerLocked()
 }
@@ -488,12 +503,14 @@ func (e *entry) halt(end func(Process) error, onlyIdle bool) (stopped bool, err 
 	e.cancelTimerLocked()
 	p, ending := e.proc, make(chan struct{})
 	e.proc, e.starting = nil, ending
+	e.enterLocked(phaseStopping)
 	e.mu.Unlock()
 
 	err = end(p)
 
 	e.mu.Lock()
 	e.starting = nil
+	e.enterLocked("")
 	e.mu.Unlock()
 	close(ending)
 	// Announced after the model's lock is released: the order is always the
@@ -559,7 +576,7 @@ func (e *entry) startProcess() (Process, error) {
 			if closed(p.Exited()) {
 				// Whoever answered, it was not the process started here: another
 				// program took the port while this one was starting.
-				return nil, fmt.Errorf("llama-server for %q exited while loading: %s", e.id, lastLine(p.Tail()))
+				return nil, fmt.Errorf("llama-server for %q %w: %s", e.id, errExitedEarly, lastLine(p.Tail()))
 			}
 			return p, nil
 		}
@@ -575,21 +592,24 @@ func (e *entry) startProcess() (Process, error) {
 			// until the machine gives up rather than until the timeout.
 			lastProgress = progress
 			deadline = time.Now().Add(start)
+			e.mu.Lock()
+			e.progress = progress
+			e.mu.Unlock()
 		}
 		select {
 		case <-e.gone:
 			_ = p.Kill()
 			return nil, errRetired
 		case <-p.Exited():
-			return nil, fmt.Errorf("llama-server for %q exited while loading: %s", e.id, lastLine(p.Tail()))
+			return nil, fmt.Errorf("llama-server for %q %w: %s", e.id, errExitedEarly, lastLine(p.Tail()))
 		case <-time.After(probeInterval):
 		}
 		if time.Now().After(deadline) {
 			_ = p.Kill()
 			if answered {
-				return nil, fmt.Errorf("llama-server for %q made no loading progress for %s: %s", e.id, start, lastLine(p.Tail()))
+				return nil, fmt.Errorf("llama-server for %q made no loading progress for %s: %s (%w)", e.id, start, lastLine(p.Tail()), errStartTimeout)
 			}
-			return nil, fmt.Errorf("llama-server for %q did not answer %s within %s: %s", e.id, e.checkPath(), start, lastLine(p.Tail()))
+			return nil, fmt.Errorf("llama-server for %q did not answer %s within %s: %s (%w)", e.id, e.checkPath(), start, lastLine(p.Tail()), errStartTimeout)
 		}
 	}
 }
@@ -636,6 +656,8 @@ func probeProgress(body []byte) (progress *float64, message string) {
 	var said struct {
 		Progress *float64 `json:"progress"`
 		Message  string   `json:"message"`
+		// llama-server's own shape: {"error":{"message":"Loading model"}}.
+		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(body, &said); err != nil {
 		return nil, ""
@@ -649,6 +671,14 @@ func probeProgress(body []byte) (progress *float64, message string) {
 			v = 1
 		}
 		progress = &v
+	}
+	if said.Message == "" {
+		var inner struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(said.Error, &inner) == nil {
+			said.Message = inner.Message
+		}
 	}
 	return progress, cleanProbeMessage(said.Message)
 }

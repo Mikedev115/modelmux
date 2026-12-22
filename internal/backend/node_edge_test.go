@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestNodeFallsBackToModelsWhenStateFails(t *testing.T) {
@@ -93,9 +92,7 @@ func TestNodeCacheTTLExpires(t *testing.T) {
 		t.Fatalf("state hits = %d, want 1 within the TTL", got)
 	}
 
-	n.mu.Lock()
-	n.fetched = time.Now().Add(-(n.ttl + time.Second))
-	n.mu.Unlock()
+	n.models.forget()
 	if list, err := n.Models(context.Background()); err != nil || len(list) != 1 {
 		t.Fatalf("Models after TTL = %+v, %v", list, err)
 	}

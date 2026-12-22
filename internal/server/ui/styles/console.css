@@ -648,3 +648,5 @@
   .console-size-group { display: none !important; }
   .dock-pills .dock-pill:nth-child(n+3) { display: none; }
 }
+
+.console-load { display: grid; gap: 6px; padding: 8px 12px; font-size: 12px; }

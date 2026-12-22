@@ -255,7 +255,8 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 {"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
 ```
 
-Text mode prints one line per backend and per model. Exit 1 with
+Text mode prints one line per backend and per model, with `offline (refused)`,
+`loading 40%` or `failed (port_busy)` where that is what it is doing. Exit 1 with
 `unreachable` when nothing answers.
 
 ### `modelmux models`
