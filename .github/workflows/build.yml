@@ -31,6 +31,15 @@ jobs:
         run: go test ./... -race
       - if: matrix.os == 'windows-latest'
         run: go test ./...
+      # The macOS arm64 download is cross-compiled below; this is the one
+      # machine that can start it, built with the same flags.
+      - if: matrix.os == 'macos-latest'
+        env:
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/modelmux" ./cmd/modelmux
+          "$RUNNER_TEMP/modelmux" -version
 
   build:
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
@@ -39,8 +48,10 @@ jobs:
       fail-fast: false
       matrix:
         # runs says the runner can execute the binary it just built: a
-        # linux/arm64 or darwin/amd64 build is cross-compiled on an x86
-        # ubuntu runner, so only its bytes are checked, not its start.
+        # linux/arm64 or darwin build is cross-compiled on an x86 ubuntu
+        # runner, so only its bytes are checked, not its start. macOS runners
+        # are scarce: a second one was twice never handed out, and a release
+        # waits for every job here. Go signs darwin/arm64 ad hoc on any host.
         include:
           - goos: windows
             goarch: amd64
@@ -59,9 +70,9 @@ jobs:
             runs: false
           - goos: darwin
             goarch: arm64
-            runner: macos-latest
+            runner: ubuntu-latest
             ext: ""
-            runs: true
+            runs: false
           - goos: darwin
             goarch: amd64
             runner: ubuntu-latest
