@@ -32,7 +32,7 @@ const ALLOWED_INTERNAL = new Set([
   ...LANGS.flatMap((lang) => SLUGS.map((slug) => docHref(lang, slug))),
 ]);
 
-describe("renderMarkdown on the eight docs sources", () => {
+describe("renderMarkdown on the docs sources", () => {
   it("has exactly one H1 per page", () => {
     for (const lang of LANGS) {
       for (const slug of SLUGS) {
@@ -59,18 +59,22 @@ describe("renderMarkdown on the eight docs sources", () => {
     }
   });
 
-  it("keeps no .md hrefs", () => {
+  it("keeps no .md hrefs except to the repository on GitHub", () => {
     for (const lang of LANGS) {
       for (const slug of SLUGS) {
         const { doc } = rendered(lang, slug);
         const hrefs = [...doc.html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]);
-        const md = hrefs.filter((href) => href.split("#")[0].endsWith(".md"));
+        const md = hrefs.filter(
+          (href) =>
+            href.split("#")[0].endsWith(".md") &&
+            !href.startsWith("https://github.com/Mikedev115/modelmux/blob/main/"),
+        );
         expect(md, `${docFile(lang, slug)}: .md hrefs left in output`).toEqual([]);
       }
     }
   });
 
-  it("points every internal /modelmux/ href at one of the ten routes", () => {
+  it("points every internal /modelmux/ href at a page that exists", () => {
     for (const lang of LANGS) {
       for (const slug of SLUGS) {
         const { doc } = rendered(lang, slug);
@@ -164,24 +168,28 @@ describe("renderMarkdown on the eight docs sources", () => {
 });
 
 describe("docs routes and metadata", () => {
-  it("docHref produces the eight docs paths in both languages", () => {
-    expect(SLUGS).toEqual(["", "cli", "agents", "security"]);
+  it("docHref produces the docs paths in both languages", () => {
+    expect(SLUGS).toEqual(["", "install", "cli", "agents", "security"]);
     expect(SLUGS.map((slug) => docHref("en", slug))).toEqual([
       "/modelmux/docs/",
+      "/modelmux/docs/install/",
       "/modelmux/docs/cli/",
       "/modelmux/docs/agents/",
       "/modelmux/docs/security/",
     ]);
     expect(SLUGS.map((slug) => docHref("th", slug))).toEqual([
       "/modelmux/th/docs/",
+      "/modelmux/th/docs/install/",
       "/modelmux/th/docs/cli/",
       "/modelmux/th/docs/agents/",
       "/modelmux/th/docs/security/",
     ]);
   });
 
-  it("reads the hub version 0.4.0 from internal/cli/cli.go", () => {
-    expect(VERSION).toBe("0.4.0");
+  it("reads the hub version from internal/cli/cli.go", () => {
+    const cli = readFileSync(resolve(REPO, "internal/cli/cli.go"), "utf8");
+    expect(VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(cli).toContain(`const Version = "${VERSION}"`);
   });
 
   it("ships a static 404 page linking both home pages", () => {
@@ -200,7 +208,7 @@ describe("built docs output", () => {
     }),
   );
 
-  it("has all eight docs HTML files and llms.txt after build", () => {
+  it("has all docs HTML files and llms.txt after build", () => {
     for (const { rel } of docsFiles) {
       expect(() => buildFile(rel), `missing built page ${rel}`).not.toThrow();
     }
@@ -208,12 +216,12 @@ describe("built docs output", () => {
     expect(llms.startsWith("# modelmux docs")).toBe(true);
     const urls = [...llms.matchAll(/https:\/\/mikedev115\.github\.io\/modelmux\/[^\s)]+/g)].map((m) => m[0]);
     const expected = LANGS.flatMap((lang) => SLUGS.map((slug) => absoluteUrl(docHref(lang, slug))));
-    expect(urls.length, "llms.txt should list exactly 8 URLs").toBe(8);
-    expect(new Set(urls).size, "llms.txt URLs should be unique").toBe(8);
+    expect(urls.length, "llms.txt should list every docs page once").toBe(expected.length);
+    expect(new Set(urls).size, "llms.txt URLs should be unique").toBe(expected.length);
     expect([...urls].sort()).toEqual([...expected].sort());
   });
 
-  it("emits per-page title, description, canonical and alternates for all eight docs pages", () => {
+  it("emits per-page title, description, canonical and alternates for all docs pages", () => {
     for (const { lang, slug, rel } of docsFiles) {
       const html = buildFile(rel);
       const t = dict(lang);
@@ -236,7 +244,7 @@ describe("built docs output", () => {
     }
   });
 
-  it("documents the four manifest pages in each language in llms.txt labels", () => {
+  it("documents the manifest pages in each language in llms.txt labels", () => {
     const llms = buildFile("llms.txt");
     for (const lang of LANGS) {
       const t = dict(lang);

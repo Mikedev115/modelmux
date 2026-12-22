@@ -6,6 +6,7 @@ const REPO = resolve(process.cwd(), "..");
 
 const PAIRS: [string, string][] = [
   ["README.md", "README.th.md"],
+  ["docs/install.md", "docs/install.th.md"],
   ["docs/cli.md", "docs/cli.th.md"],
   ["docs/agents.md", "docs/agents.th.md"],
   ["SECURITY.md", "SECURITY.th.md"],

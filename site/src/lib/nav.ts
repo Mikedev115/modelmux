@@ -11,7 +11,7 @@ export type NavModel = {
 
 export const GITHUB_URL = "https://github.com/Mikedev115/modelmux";
 
-// The top menu is per section, never one list of every page. The four doc
+// The top menu is per section, never one list of every page. The doc
 // pages live in the docs sidebar; they never appear here.
 export function navFor(lang: Lang, section: Section, pathname: string): NavModel {
   const t = dict(lang);
@@ -27,6 +27,7 @@ export function navFor(lang: Lang, section: Section, pathname: string): NavModel
         ]
       : [
           { href: "#features", label: t.nav.features },
+          { href: "#install", label: t.nav.install },
           { href: "#quickstart", label: t.nav.quickstart },
           { href: docHref(lang, ""), label: t.nav.docs },
         ];

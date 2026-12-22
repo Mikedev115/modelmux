@@ -1,72 +1,71 @@
-/* Design tokens copied verbatim from internal/server/ui/app.css:73-156 (dark
-   :root and :root[data-theme="light"]) and the eight @font-face rules from
-   app.css:8-71, with their URLs pointed at the site's own /modelmux/fonts/.
-   The hub is the source: change tokens there first.
-   site/test/tokens.test.ts compares these values with the hub stylesheet. */
+/* Copied verbatim from the hub's internal/server/ui/styles/tokens.css: the
+   colour tokens below and the first eight font faces, with their URLs pointed
+   at the site's own /modelmux/fonts/. The hub is the source: change fonts there
+   first. site/test/tokens.test.ts compares these values with the hub. */
 
 @font-face {
-  font-family: "IBM Plex Sans Thai Looped";
+  font-family: "Inter";
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-thai-400.woff2") format("woff2");
-  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
+  src: url("/modelmux/fonts/inter-latin-400.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-  font-family: "IBM Plex Sans Thai Looped";
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/modelmux/fonts/inter-latin-500.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/modelmux/fonts/inter-latin-600.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/modelmux/fonts/inter-latin-700.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "IBM Plex Sans Thai";
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-latin-400.woff2") format("woff2");
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  src: url("/modelmux/fonts/plex-thai-sans-thai-400.woff2") format("woff2");
+  unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
 }
 @font-face {
-  font-family: "IBM Plex Sans Thai Looped";
+  font-family: "IBM Plex Sans Thai";
   font-style: normal;
   font-weight: 500;
   font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-thai-500.woff2") format("woff2");
+  src: url("/modelmux/fonts/plex-thai-sans-thai-500.woff2") format("woff2");
   unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
 }
 @font-face {
-  font-family: "IBM Plex Sans Thai Looped";
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-latin-500.woff2") format("woff2");
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-@font-face {
-  font-family: "IBM Plex Sans Thai Looped";
+  font-family: "IBM Plex Sans Thai";
   font-style: normal;
   font-weight: 600;
   font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-thai-600.woff2") format("woff2");
+  src: url("/modelmux/fonts/plex-thai-sans-thai-600.woff2") format("woff2");
   unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
 }
 @font-face {
-  font-family: "IBM Plex Sans Thai Looped";
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-latin-600.woff2") format("woff2");
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-@font-face {
-  font-family: "IBM Plex Sans Thai Looped";
+  font-family: "IBM Plex Sans Thai";
   font-style: normal;
   font-weight: 700;
   font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-thai-700.woff2") format("woff2");
+  src: url("/modelmux/fonts/plex-thai-sans-thai-700.woff2") format("woff2");
   unicode-range: U+02D7, U+0303, U+0331, U+0E01-0E5B, U+200C-200D, U+25CC;
-}
-@font-face {
-  font-family: "IBM Plex Sans Thai Looped";
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url("/modelmux/fonts/plex-thai-looped-latin-700.woff2") format("woff2");
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
 :root {
@@ -109,8 +108,8 @@
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 18px;
-  --sans: "IBM Plex Sans Thai Looped", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Thai", "Sarabun", sans-serif;
-  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: "Inter", "IBM Plex Sans Thai", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Noto Sans Thai", system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }

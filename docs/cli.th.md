@@ -199,7 +199,7 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 ```
 
 ```json
-{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
+{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.5.0"}, "backends": [], "models": []}}
 ```
 
 โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล พร้อม `offline (refused)`, `loading 40%` หรือ `failed (port_busy)` ตามสถานะจริง exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
@@ -252,4 +252,4 @@ go vet ./...
 go test ./...
 ```
 
-ไบนารีสำหรับ release ถูกบิลด์สำหรับห้าเป้าหมายโดย `.github/workflows/build.yml` และแนบไปกับแท็ก `v*` พร้อม `SHA256SUMS.txt`
+ไบนารีสำหรับ release ถูกบิลด์สำหรับห้าเป้าหมายโดย `.github/workflows/build.yml` และแนบไปกับแท็ก `v*` พร้อม `SHA256SUMS.txt` รวมทั้งตัวติดตั้งสำหรับ Windows และ Linux — ดู [`docs/install.th.md`](install.th.md)

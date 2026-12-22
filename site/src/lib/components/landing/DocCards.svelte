@@ -8,6 +8,7 @@
 
   const cards: { slug: DocSlug; key: DocKey }[] = [
     { slug: "", key: "overview" },
+    { slug: "install", key: "install" },
     { slug: "cli", key: "cli" },
     { slug: "agents", key: "agents" },
     { slug: "security", key: "security" },

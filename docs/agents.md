@@ -407,6 +407,19 @@ what the route is for, not a bug to work around.
 | `POST /hub/v1/resume` | admin | `{"paused":false}` |
 | `GET /hub/v1/events` | admin | the `/hub/v1/state` body as server-sent events |
 | `POST /hub/v1/inflight/{id}/cancel` | admin | `{"cancelled":"<id>"}` |
+| `GET /hub/v1/config/export` | admin | `hub.json` as a download |
+| `POST /hub/v1/config/import` | admin | `{"ok":true,"restart_required":true}` |
+| `GET /hub/v1/env-check?name=N` | admin | `{"name":"N","found":true}`; never the value |
+| `POST /hub/v1/backends` | admin | `{"ok":true}` |
+| `POST /hub/v1/backends/test` | admin | the probe of one entry, nothing saved |
+| `DELETE /hub/v1/backends/{kind}/{name}` | admin | `{"ok":true}` |
+| `POST /hub/v1/auth-mode` | admin | `{"ok":true}` |
+| `POST /hub/v1/limits` | admin | `{"ok":true}` |
+| `DELETE /hub/v1/limits/{model}` | admin | `{"ok":true}` |
+| `DELETE /hub/v1/models/{id}/settings` | admin | `{"ok":true}` |
+| `POST /hub/v1/keys/{name}/revoke` | admin | `{"ok":true,"revoked":true}` |
+| `POST /hub/v1/maintenance/clear-logs` | admin | `{"ok":true}` |
+| `POST /hub/v1/maintenance/clear-cache` | admin | `{"ok":true}` |
 | `POST /hub/v1/settings` | admin | `{"ok":true,"restart_required":true}` |
 | `POST /hub/v1/gateway` | admin | `{"ok":true}` |
 | `POST /hub/v1/models/{id}/settings` | admin | `{"ok":true}` |
@@ -466,8 +479,9 @@ what the route is for, not a bug to work around.
 - `POST /hub/v1/settings`, `/hub/v1/keys`, `/hub/v1/routes` and
   `/hub/v1/selectors` (with their `DELETE` forms) write the same `hub.json`
   through the same validate, build and atomic save as a backend edit, and
-  answer `restart_required: true`: the running hub reads the listener, keys,
-  routes and selectors at start. `POST /hub/v1/settings` takes `bind`,
+  answer `restart_required: true`. Only the listener and a key read from the
+  environment (`token_env`) really wait for that restart; routes and selectors
+  are used from the next request. `POST /hub/v1/settings` takes `bind`,
   `token_env`, `tls_cert`, `tls_key` and `allow_plaintext`; the key body is a
   `keys[]` entry (`token_env`, never a token; it also accepts `tpm`,
   `daily_tokens` and `monthly_usd`), the route body a `routes[]` entry, and the

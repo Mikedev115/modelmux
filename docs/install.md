@@ -1,84 +1,126 @@
 # Installing modelmux
 
-Three installer files come out of a release, built from the same commit as
-the raw binaries:
+Every file below is on the
+[latest release](https://github.com/Mikedev115/modelmux/releases/latest). Pick
+the one for your machine:
 
-| file | platform | what it does |
-|:--|:--|:--|
-| `modelmux-setup.exe` | Windows amd64 | NSIS installer, per user, no elevation |
-| `modelmux_<version>_amd64.deb` | Debian/Ubuntu amd64 | puts `modelmux` in `/usr/bin` |
-| `modelmux-linux-amd64-portable.tar.gz` | any Linux amd64 | one `modelmux/` folder the user owns |
+| file | for |
+|:--|:--|
+| `modelmux-setup.exe` | Windows 10/11, amd64: an installer for the current user |
+| `modelmux-windows-amd64.exe` | Windows, amd64: the program alone, nothing installed |
+| `modelmux_<version>_amd64.deb` | Debian and Ubuntu, amd64 |
+| `modelmux-linux-amd64-portable.tar.gz` | any Linux, amd64: one folder you own |
+| `modelmux-linux-amd64`, `modelmux-linux-arm64` | any Linux: the program alone |
+| `modelmux-darwin-arm64` | macOS on Apple silicon |
+| `modelmux-darwin-amd64` | macOS on Intel |
+| `SHA256SUMS.txt` | the checksum of every file above |
 
-All release files are listed in `SHA256SUMS.txt`.
+modelmux does not bring a model or a model server with it. Install
+[Ollama](https://ollama.com) or have a `llama-server` and a GGUF file ready.
 
-## Windows — `modelmux-setup.exe`
+## Windows
 
-Installs to `%LOCALAPPDATA%\Programs\modelmux` as the current user (no UAC),
-copies `modelmux.exe`, adds that folder to the **user** PATH, and registers
-an entry in Settings → Apps (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\modelmux`).
+Run `modelmux-setup.exe`. It installs to `%LOCALAPPDATA%\Programs\modelmux`
+without administrator rights, adds that folder to your **user** PATH and adds
+an entry in Settings → Apps.
 
-- Silent install: `modelmux-setup.exe /S` (`/D=<folder>` last, unquoted, picks
-  another folder — the switches the future updater will use).
-- Uninstall: Settings → Apps → modelmux, or
+The installer is not signed yet, so SmartScreen says "Windows protected your
+PC". Compare the checksum first (see *Check a download* below), then choose
+**More info** → **Run anyway**.
+
+Open a **new** terminal afterwards; one that was already open does not have the
+new PATH.
+
+- Silent install: `modelmux-setup.exe /S`. Add `/D=<folder>` last and without
+  quotes to choose another folder.
+- Remove: Settings → Apps → modelmux, or
   `"%LOCALAPPDATA%\Programs\modelmux\uninstall.exe" /S`.
-- PATH is edited by `modelmux.exe path add|remove` itself
-  (`internal/cli/path_windows.go`), not by NSIS: NSIS registry strings stop
-  at 1024 characters and PowerShell expands `%VARS%`, each of which corrupts
-  a PATH. The value is written as `REG_EXPAND_SZ`, `%USERPROFILE%` entries
-  untouched, and running programs are told through `WM_SETTINGCHANGE`.
-- A hub running from the folder blocks the copy until it is stopped (the
-  installer asks before copying).
-- `hub.json` and anything else the user keeps are never removed.
+- A hub that runs from the folder must be stopped first; the installer says so
+  and waits.
 
-## Linux — `.deb` and portable tarball
-
-`modelmux_<version>_amd64.deb` installs `/usr/bin/modelmux` and
-`/usr/share/doc/modelmux/copyright`. No service unit is installed and nothing
-starts at boot: run `modelmux init` then `modelmux -config hub.json`
-wherever you want the hub, or add your own service.
+## Debian and Ubuntu
 
 ```sh
-sudo apt install ./modelmux_0.4.0_amd64.deb
-modelmux -version
-sudo apt remove modelmux
+sudo apt install ./modelmux_0.5.0_amd64.deb
+modelmux version
 ```
 
-`modelmux-linux-amd64-portable.tar.gz` unpacks to one `modelmux/` folder
-holding the binary and an empty `.modelmux-portable` marker. The folder is
-the user's own, so the future updater may replace the binary in place; the
-`.deb` is root-owned and will only point at the release page.
+The package puts one program in `/usr/bin` and needs nothing else. Remove it
+with `sudo apt remove modelmux`.
 
-## Building them
+## Any other Linux
 
 ```sh
-pwsh -File installer/windows/build.ps1        # needs Go + NSIS (makensis)
-bash installer/linux/build.sh                 # needs Go + dpkg-deb (WSL is fine)
-bash installer/linux/install-test.sh          # Docker: ubuntu 22.04/24.04, debian 12/13
+curl -LO https://github.com/Mikedev115/modelmux/releases/latest/download/modelmux-linux-amd64-portable.tar.gz
+tar -xzf modelmux-linux-amd64-portable.tar.gz
+./modelmux/modelmux version
 ```
 
-Outputs land in `dist/` (`dist/linux/` for the Linux pair). The version is
-read from `internal/cli/cli.go`, the one place it lives, so an installer
-cannot carry a different number from the binary it installs. On a `v*` tag,
-`.github/workflows/build.yml` runs both builds on the matching runner and
-attaches the three installer files to the release.
+The folder is yours: put it anywhere, delete it to remove modelmux. On arm64
+download `modelmux-linux-arm64` instead and make it executable with `chmod +x`.
+The programs are static, so the distribution does not matter.
 
-## Prepared for the updater (not built yet)
+## macOS
 
-The installers and asset names follow what an in-app updater needs; the
-check/download/apply code does not exist yet. The design notes come from
-Aetox Harness (`internal/update/`, `cmd/aetox/installer/aetox-cli.nsi`), whose
-updater has been used in production:
+```sh
+curl -Lo modelmux https://github.com/Mikedev115/modelmux/releases/latest/download/modelmux-darwin-arm64
+chmod +x modelmux
+./modelmux version
+```
 
-| piece | already in place | what the updater will add |
-|:--|:--|:--|
-| Windows channel | per-user NSIS install; `/S /D=<folder>` replaces the exe silently; `path add` is idempotent | detect the channel from the exe path (`%LOCALAPPDATA%\Programs\modelmux`), wait for the hub process to exit, run the setup silently, start `modelmux -config …` again |
-| Linux portable channel | tarball with `.modelmux-portable` marker | detect the marker beside the exe, swap the binary (rename aside works on Linux), restart |
-| Linux `.deb` channel | root-owned in `/usr/bin` | no self-update — point at the release page |
-| release check | `v*` tags publish `SHA256SUMS.txt` | query the releases list (`/releases?per_page=30`, not `/latest` — Aetox's `update.go` explains the tool archive that broke every install), parse `v*` tags, fail open, cache the ETag, `MODELMUX_DISABLE_UPDATE_CHECK` to switch it off |
-| verification | SHA-256 sums | a signature over the checksums (Aetox signs `checksums.txt` into `checksums.txt.sig` with ed25519 and embeds the public key) checked before hashing; the installers are unsigned today, which also earns a SmartScreen warning on Windows |
-| Windows exe identity | NSIS installer carries version info and icon | the exe itself has no version resource or icon yet; Aetox's `cmd/enginewinres` exists because an unnamed exe tripped Defender's cloud classifier |
+Use `modelmux-darwin-amd64` on an Intel Mac. A copy downloaded with a browser
+is quarantined because it is not signed; `xattr -d com.apple.quarantine modelmux`
+clears that after you have compared the checksum.
 
-Open question for the updater, not decided here: the hub is a server, not a
-window — "restart to update" means interrupting whatever requests are in
-flight, so the design has to say whether the hub restarts itself, asks the
-user, or only stages the new version until the next start.
+## First start
+
+```sh
+modelmux init
+modelmux -config hub.json
+```
+
+`init` writes `hub.json` in the current folder with Ollama on this machine as
+the only backend. The second command serves it until Ctrl-C. Open
+`http://127.0.0.1:11435/` for the web UI, and point any OpenAI client at
+`http://127.0.0.1:11435/v1`. `modelmux doctor` says what is missing when
+nothing is listed.
+
+Nothing starts at boot: no Windows service and no systemd unit is installed.
+
+## Check a download
+
+Compare the file with its line in `SHA256SUMS.txt`.
+
+On Windows:
+
+```powershell
+Get-FileHash modelmux-setup.exe -Algorithm SHA256
+```
+
+On Linux, in the folder with the download and `SHA256SUMS.txt`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+On macOS:
+
+```sh
+shasum -a 256 modelmux
+```
+
+## Update
+
+modelmux does not update itself. Stop the hub, install the new file the same
+way over the old one, and start the hub again. `hub.json`, its
+`.metrics.jsonl` file and the `rag` folder live where you keep them; installing
+and removing modelmux never touches them.
+
+## Build it yourself
+
+```sh
+go build -o modelmux ./cmd/modelmux
+```
+
+Go is the only requirement. The installers are built by the scripts in
+`installer/`, described in [`installer/README.md`](../installer/README.md).

@@ -8,7 +8,7 @@ describe("routeOf", () => {
   });
 
   it("maps the fixed docs table in both languages", () => {
-    const slugs: DocSlug[] = ["", "cli", "agents", "security"];
+    const slugs: DocSlug[] = ["", "install", "cli", "agents", "security"];
     for (const slug of slugs) {
       const tail = slug === "" ? "" : `${slug}/`;
       expect(routeOf(`/modelmux/docs/${tail}`)).toEqual({ lang: "en", section: "docs", slug });
@@ -28,6 +28,7 @@ describe("routeOf", () => {
 describe("docHref", () => {
   it("builds every docs URL under the base path", () => {
     expect(docHref("en", "")).toBe("/modelmux/docs/");
+    expect(docHref("en", "install")).toBe("/modelmux/docs/install/");
     expect(docHref("en", "cli")).toBe("/modelmux/docs/cli/");
     expect(docHref("en", "agents")).toBe("/modelmux/docs/agents/");
     expect(docHref("en", "security")).toBe("/modelmux/docs/security/");

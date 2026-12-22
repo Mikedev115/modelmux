@@ -92,6 +92,28 @@ jobs:
         if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
         shell: pwsh
         run: ./installer/windows/build.ps1 -SkipBuild -Exe dist/modelmux-windows-amd64.exe -OutFile dist/modelmux-setup.exe
+      # Installs for real, the way a user does, then removes it: a broken
+      # installer must stop the release and not reach a machine.
+      - name: Install, run and remove the Windows installer
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: |
+          $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $dir = "$env:LOCALAPPDATA\Programs\modelmux"
+          $p = Start-Process dist/modelmux-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup exited $($p.ExitCode)" }
+          & "$dir\modelmux.exe" version
+          if ($LASTEXITCODE -ne 0) { throw 'the installed program does not run' }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($path -split ';') -notcontains $dir) { throw "not on the user PATH: $path" }
+          if (-not (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\modelmux')) { throw 'no entry in Settings > Apps' }
+          # _?= keeps the uninstaller in this process, so -Wait really waits.
+          Start-Process "$dir\uninstall.exe" -ArgumentList '/S', "_?=$dir" -Wait
+          if (Test-Path "$dir\modelmux.exe") { throw 'the program is still there after uninstall' }
+          $after = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($after -split ';') -contains $dir) { throw "still on the user PATH: $after" }
+          "user PATH before: $before"
+          "user PATH after:  $after"
       - uses: actions/upload-artifact@v4
         if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
         with:
@@ -101,6 +123,9 @@ jobs:
       - name: Build the Linux installers
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: bash installer/linux/build.sh
+      - name: Install, run and remove the Linux packages
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: bash installer/linux/install-test.sh ubuntu:24.04 debian:12
       - uses: actions/upload-artifact@v4
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         with:
@@ -125,6 +150,8 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot read the repository from git.
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \

@@ -5,12 +5,13 @@ import { langOf, stripBase } from "#lib/lang.ts";
 export type Section = "landing" | "docs";
 // URL slugs of the fixed documentation pages. "" is the docs index under
 // /docs/; the others live at /docs/<slug>/.
-export type DocSlug = "" | "cli" | "agents" | "security";
-export type DocKey = "overview" | "cli" | "agents" | "security";
+export type DocSlug = "" | "install" | "cli" | "agents" | "security";
+export type DocKey = "overview" | "install" | "cli" | "agents" | "security";
 
 // Dictionary keys for the doc pages: the docs index is the overview.
 export const DOC_KEYS: Record<DocSlug, DocKey> = {
   "": "overview",
+  install: "install",
   cli: "cli",
   agents: "agents",
   security: "security",
@@ -18,7 +19,7 @@ export const DOC_KEYS: Record<DocSlug, DocKey> = {
 
 export type Route = { lang: Lang; section: Section; slug?: DocSlug };
 
-const DOC_PAGES: DocSlug[] = ["cli", "agents", "security"];
+const DOC_PAGES: DocSlug[] = ["install", "cli", "agents", "security"];
 
 // Fixed page table. Anything that is not one of these pages is not a route.
 export function routeOf(pathname: string): Route | null {

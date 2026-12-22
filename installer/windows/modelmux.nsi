@@ -14,7 +14,7 @@ Unicode true
 ## PowerShell is also the shape Defender's cloud model flags.
 ##
 ## Built by installer/windows/build.ps1 and .github/workflows/build.yml:
-##   makensis /INPUTCHARSET UTF8 -DVERSION=0.4.0 -DEXE=<modelmux.exe> -DOUTFILE=<path>\modelmux-setup.exe
+##   makensis /INPUTCHARSET UTF8 -DVERSION=<x.y.z> -DEXE=<modelmux.exe> -DOUTFILE=<path>\modelmux-setup.exe
 ##            installer\windows\modelmux.nsi
 ##
 ## `/S /D=<folder>` (NSIS's own silent switches, /D= last and unquoted) is how

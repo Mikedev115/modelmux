@@ -15,7 +15,7 @@ import (
 )
 
 // Version is what -version prints and what /hub/v1/state reports.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // Exit codes. A caller branches on these instead of on the message.
 const (
