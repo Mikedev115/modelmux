@@ -88,6 +88,13 @@ jobs:
           name: modelmux-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/modelmux-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
           if-no-files-found: error
+      # The runner image no longer carries NSIS, and build.ps1 needs makensis.
+      - name: Install NSIS
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco exited $LASTEXITCODE" }
       - name: Build the Windows installer
         if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
         shell: pwsh

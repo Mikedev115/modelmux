@@ -5,8 +5,8 @@
 #
 # The version comes from internal/cli/cli.go, the one place it lives, so the
 # installer cannot carry a different number from the binary it installs.
-# Needs Go on PATH and NSIS (makensis); GitHub's windows runner has NSIS at
-# C:\Program Files (x86)\NSIS\makensis.exe.
+# Needs Go on PATH and NSIS (makensis), found on PATH or in its default folder
+# C:\Program Files (x86)\NSIS. The build workflow installs NSIS itself.
 param(
     [string]$Exe,
     [string]$OutFile,
