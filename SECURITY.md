@@ -146,6 +146,18 @@ A node is another machine, and its answer is data from outside:
   scope says `admin`. The body is capped at 1 MiB and goes through the same
   validation a start does, and the new backends are built before the file is
   replaced — a change that cannot work leaves the hub serving what it served.
+- A hub that asks for no key refuses other websites. Loopback is the only
+  credential there, and a browser lends it to every page it opens, so a request
+  whose `Host` is not this machine's own name (`untrusted_host`, DNS rebinding)
+  or whose `Origin` is another site (`cross_site`) is a 403. Name an origin in
+  `cors_origins` to admit it; `*` opens the model routes only, never the admin
+  ones. A hub that asks for a key does not need this: a browser never attaches
+  the key by itself.
+- `auth_mode: "none"` holds only while the listener is loopback. `-addr` with
+  another address is refused at start, and turning auth off from the page does
+  not open a listener that already reaches the network.
+- A write that would leave a hub asking for keys with no `admin` key is refused
+  (`no_admin_key`).
 
 ### Requests and inputs
 

@@ -26,6 +26,7 @@ import (
 
 	"github.com/Mikedev115/modelmux/internal/backend"
 	"github.com/Mikedev115/modelmux/internal/config"
+	"github.com/Mikedev115/modelmux/internal/rag"
 )
 
 // maxRequestBody bounds a chat body before the handler parses it; a var so a
@@ -52,6 +53,10 @@ type Server struct {
 	globalInflight atomic.Int64
 	// defaultToken keeps the env-based default token so live key reloads retain it.
 	defaultToken string
+	// listen is the address this process accepts on, set once before it
+	// serves. It is not cfg.Bind: -addr overrides that for one run, and an edit
+	// changes the file while the old listener stays open.
+	listen string
 
 	// mu guards backends: a write from the page swaps the list while requests
 	// are still reading it. The slice is replaced, never mutated, so a reader
@@ -73,7 +78,12 @@ type Server struct {
 	modelLimits *modelLimiter
 	metrics     *metrics
 	analytics   *analyticsStore
+	keyBudgets  *keyBudgetTracker
+	cache       *cacheManager
 	inflight    *inflightRegistry
+	// selState holds selector runtime state: round-robin counters and latency
+	// estimates. It starts empty on every process start.
+	selState selectorState
 
 	// clock reads the time the state snapshot reports. The events stream
 	// decides whether to send by comparing snapshots, so a test holds this
@@ -83,6 +93,11 @@ type Server struct {
 	// logs is this server's ring for /hub/v1/logs. Nil reads the process ring
 	// CaptureLogs installed; a test points it at its own.
 	logs *logRing
+
+	// ragMu guards ragStore, which SetConfig replaces when the configuration
+	// changes while a request may still be holding the previous store.
+	ragMu    sync.Mutex
+	ragStore *rag.Store
 }
 
 // Key is one credential a client may present. Scope limits which backends it
@@ -104,6 +119,14 @@ type Key struct {
 	// DailyRequests caps what this key may send to backends off this
 	// machine in one day; zero is no cap.
 	DailyRequests int
+	// TPM caps this key at that many tokens a minute; zero is no cap.
+	TPM int
+	// DailyTokens caps this key at that many tokens per local calendar day;
+	// zero is no cap.
+	DailyTokens int
+	// MonthlyUSD caps this key at that much spend per calendar month; zero is
+	// no cap.
+	MonthlyUSD float64
 	// Admin lets this key change hub.json from the page. It is not a
 	// reach: scope still says which backends the key may send to.
 	Admin bool
@@ -132,6 +155,7 @@ type keyEntry struct {
 // New builds the server. An empty token means the hub is reachable only from
 // this machine (main refuses to start otherwise).
 func New(backends []backend.Backend, token, version string) *Server {
+	analytics := newAnalyticsStore()
 	s := &Server{
 		backends:    backends,
 		version:     version,
@@ -142,8 +166,11 @@ func New(backends []backend.Backend, token, version string) *Server {
 		cooldown:    newCooldownTable(),
 		modelLimits: newModelLimiter(),
 		metrics:     newMetrics(),
-		analytics:   newAnalyticsStore(),
+		analytics:   analytics,
+		keyBudgets:  newKeyBudgetTracker(analytics),
+		cache:       newCacheManager(),
 		inflight:    newInflight(),
+		selState:    selectorState{rr: map[string]uint64{}, lat: map[string]*ewma{}},
 		clock:       time.Now,
 	}
 	if token != "" {
@@ -183,12 +210,28 @@ func (s *Server) reloadKeys(cfg *config.Config) {
 		revokedByName[k.Name] = k.Revoked
 	}
 
+	specByName := make(map[string]config.KeySpec, len(cfg.Keys))
+	for _, k := range cfg.Keys {
+		specByName[k.Name] = k
+	}
+
 	s.mu.RLock()
 	var keptStartup []keyEntry
+	prior := map[string]keyEntry{}
 	for _, e := range s.keys {
+		if e.k.TokenHash != "" {
+			prior[e.k.TokenHash] = e
+		}
 		if e.k.TokenHash == "" {
 			if rev, ok := revokedByName[e.k.Name]; ok {
 				e.k.Revoked = rev
+			}
+			// The startup key carries its token from the environment; budget
+			// caps come from hub.json so a live edit applies without restart.
+			if spec, ok := specByName[e.k.Name]; ok {
+				e.k.TPM = spec.TPM
+				e.k.DailyTokens = spec.DailyTokens
+				e.k.MonthlyUSD = spec.MonthlyUSD
 			}
 			keptStartup = append(keptStartup, e)
 		}
@@ -207,6 +250,23 @@ func (s *Server) reloadKeys(cfg *config.Config) {
 				globs = parsed
 			}
 		}
+		// What a key has already spent outlives the save: a fresh bucket here
+		// would hand every key its whole allowance back each time anyone
+		// changed any setting.
+		limit, read, day := newLimiter(k.RPM), newLimiter(readPerMinute), newDayCount(k.DailyRequests)
+		if was, ok := prior[k.TokenHash]; ok {
+			if was.k.RPM == k.RPM {
+				limit = was.limit
+			}
+			if was.read != nil {
+				read = was.read
+			}
+			if was.k.DailyRequests == k.DailyRequests {
+				day = was.day
+			} else if day != nil {
+				day.n = was.day.used()
+			}
+		}
 		next = append(next, keyEntry{
 			k: Key{
 				Name:          k.Name,
@@ -216,11 +276,14 @@ func (s *Server) reloadKeys(cfg *config.Config) {
 				ModelGlobs:    globs,
 				RPM:           k.RPM,
 				DailyRequests: k.DailyRequests,
+				TPM:           k.TPM,
+				DailyTokens:   k.DailyTokens,
+				MonthlyUSD:    k.MonthlyUSD,
 				Admin:         slices.Contains(k.Scope, "admin"),
 			},
-			limit: newLimiter(k.RPM),
-			read:  newLimiter(readPerMinute),
-			day:   newDayCount(k.DailyRequests),
+			limit: limit,
+			read:  read,
+			day:   day,
 		})
 	}
 	s.mu.Lock()
@@ -234,6 +297,7 @@ func (s *Server) applyLiveConfig(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
+	s.analytics.setKeepCurrentMonth(monthlyBudgetConfigured(cfg))
 	if cfg.Logging != nil {
 		SetLogLevel(cfg.Logging.LevelOrDefault())
 		s.analytics.configure(cfg.Logging.TrackUsageEnabled(), cfg.Logging.RetentionDays)
@@ -241,6 +305,7 @@ func (s *Server) applyLiveConfig(cfg *config.Config) {
 		SetLogLevel(config.LogLevelInfo)
 		s.analytics.configure(true, 30)
 	}
+	s.cache.setConfigs(modelCacheConfigs(cfg))
 }
 
 func (s *Server) configSnap() *config.Config {
@@ -252,17 +317,18 @@ func (s *Server) configSnap() *config.Config {
 // authRequired reports whether inbound requests must present a valid API key.
 func (s *Server) authRequired() bool {
 	cfg := s.configSnap()
-	if cfg != nil {
-		switch cfg.AuthMode {
-		case config.AuthModeNone:
-			if config.IsLoopback(cfg.Bind) {
-				return false
-			}
-		case config.AuthModeAPIKey:
-			return true
-		}
+	return authRequiredBy(cfg, s.listenAddr(cfg), len(s.keyList()) > 0)
+}
+
+// SetListen records the address the process really listens on. Call it before
+// serving; without it the configured bind stands in.
+func (s *Server) SetListen(addr string) { s.listen = addr }
+
+func (s *Server) listenAddr(cfg *config.Config) string {
+	if s.listen != "" || cfg == nil {
+		return s.listen
 	}
-	return len(s.keyList()) > 0
+	return cfg.Bind
 }
 
 // entryFrom is the key that admitted this request, with its bucket.
@@ -339,12 +405,22 @@ func (s *Server) backendList() []backend.Backend {
 // SetRoutes installs the route table. Without one the hub serves every model
 // its backends report, resolved by id, which is what it did before routes.
 func (s *Server) SetRoutes(routes []config.Route) {
+	s.mu.Lock()
 	s.routes = routes
+	s.mu.Unlock()
+}
+
+// routeList is the route table as it is right now. A save replaces the slice
+// and never writes into it.
+func (s *Server) routeList() []config.Route {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.routes
 }
 
 // route finds the route that names model, if any.
 func (s *Server) route(model string) (config.Route, bool) {
-	for _, r := range s.routes {
+	for _, r := range s.routeList() {
 		if r.Model == model {
 			return r, true
 		}
@@ -377,9 +453,9 @@ func (s *Server) Handler() http.Handler {
 		case accessPublic:
 			mux.HandleFunc(rt.pattern, rt.handler)
 		case accessAuth:
-			mux.HandleFunc(rt.pattern, s.auth(rt.handler))
+			mux.HandleFunc(rt.pattern, s.auth(s.browserGuard(false, rt.handler)))
 		case accessAdmin:
-			mux.HandleFunc(rt.pattern, s.auth(s.adminOnly(rt.handler)))
+			mux.HandleFunc(rt.pattern, s.auth(s.browserGuard(true, s.adminOnly(rt.handler))))
 		default:
 			// Fail where it is seen. Skipping the route would leave it
 			// answering 404, and nobody would look for the missing case.
@@ -464,6 +540,11 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "this key is over its requests a minute; retry shortly")
 				return
 			}
+		}
+		if berr := s.keyBudgets.check(entry.k, s.keyBudgets.now()); berr != nil {
+			w.Header().Set("Retry-After", retryAfter(berr.retryAfter))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", berr.code, berr.message)
+			return
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), keyCtx{}, entry)))
 	}
@@ -789,7 +870,9 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 		enAnthropic = cfgSnap.AnthropicEnabled()
 	}
 	s.cfgMu.Unlock()
-	if authMode == "" {
+	// "none" is what the file says, not what happens, while the listener still
+	// reaches past this machine.
+	if authMode != config.AuthModeAPIKey {
 		if s.authRequired() {
 			authMode = config.AuthModeAPIKey
 		} else {
@@ -807,7 +890,7 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 		},
 		Models:          make([]modelState, 0, len(list)),
 		Backends:        backends,
-		Routes:          s.routes,
+		Routes:          s.routeList(),
 		Conflicts:       conflicts,
 		Admin:           s.isAdmin(r),
 		Paused:          s.paused.Load(),
@@ -864,13 +947,14 @@ func (s *Server) stateSnapshot(r *http.Request) (stateBody, error) {
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+	// From here to the last byte, so the audit line answers "how long did
+	// that take" including a cold model load.
+	started := time.Now()
+	w = withOverhead(w, started)
 	if cfg := s.configSnap(); cfg != nil && !cfg.OpenAIEnabled() {
 		writeError(w, http.StatusForbidden, "invalid_request_error", "protocol_disabled", "OpenAI-compatible API endpoint is disabled in gateway settings")
 		return
 	}
-	// From here to the last byte, so the audit line answers "how long did
-	// that take" including a cold model load.
-	started := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -904,10 +988,44 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.serveChat(w, r, chatCall{
+		Body:         body,
+		Model:        req.Model,
+		Stream:       req.Stream,
+		Protocol:     "openai",
+		Started:      started,
+		CacheAllowed: true,
+	})
+}
+
+// chatCall is one chat completion whose body the route has already read and
+// checked. ragQuery reaches the same core with its rewritten body, so limits,
+// cooldown, loading signals and analytics happen once on either path.
+type chatCall struct {
+	Body         []byte
+	Model        string
+	Stream       bool
+	Protocol     string
+	Started      time.Time
+	HiddenParams map[string]any
+	// CacheAllowed lets the plain chat route use the exact-match response
+	// cache; RAG queries rewrite the prompt and must never hit it.
+	CacheAllowed bool
+}
+
+// serveChat routes one chat completion to a backend and writes the answer.
+func (s *Server) serveChat(w http.ResponseWriter, r *http.Request, call chatCall) {
+	if call.Protocol == "" {
+		call.Protocol = "openai"
+	}
+	if call.Started.IsZero() {
+		call.Started = time.Now()
+	}
+	body := call.Body
 	// Routing follows the model a selector or an alias names; the log line,
 	// the metric and every message keep the id the client sent.
-	model := s.target(r.Context(), req.Model)
-	if model != req.Model {
+	model := s.target(r.Context(), call.Model)
+	if model != call.Model {
 		// The body still names the alias, and a backend asked for the canonical
 		// id would also have to be handed it under that name.
 		body = backend.RenameModel(body, model)
@@ -918,19 +1036,19 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errModelDisabled):
-			writeError(w, http.StatusForbidden, "permission_error", "model_disabled", "model "+req.Model+" is disabled on this gateway")
+			writeError(w, http.StatusForbidden, "permission_error", "model_disabled", "model "+call.Model+" is disabled on this gateway")
 		case errors.Is(err, backend.ErrUnknownModel):
-			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+req.Model)
+			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", "no backend serves model "+call.Model)
 		case errors.Is(err, errKeyScope):
-			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach the backend that serves "+req.Model)
+			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach the backend that serves "+call.Model)
 		case errors.Is(err, errModelScope):
-			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach model "+req.Model)
+			writeError(w, http.StatusForbidden, "permission_error", "key_scope", "this key may not reach model "+call.Model)
 		case errors.Is(err, errDailyLimit):
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "daily_limit", "this key has used its daily requests to remote backends")
 		case errors.Is(err, errPaused):
-			s.writePaused(w, r, req.Model, started)
+			s.writePaused(w, r, call.Model, call.Started)
 		default:
-			slog.Warn("resolve failed", "model", req.Model, "err", err)
+			slog.Warn("resolve failed", "model", call.Model, "err", err)
 			writeError(w, http.StatusBadGateway, "api_error", "backend_unreachable", "a backend could not be reached; see the modelmux log")
 		}
 		return
@@ -942,6 +1060,25 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// model and a plain request take the path below untouched.
 	first := cands[0]
 
+	// Exact-match response cache: only a plain, non-streaming chat with effective
+	// temperature zero and a cache configured for the resolved target is eligible.
+	// A hit still passes per-model limits and concurrency admission through
+	// serveChatCacheHit before writing anything.
+	var cacheCfg config.ModelCache
+	cacheKeyStr := ""
+	cacheEligible := false
+	if cfg, ok := s.chatCacheEligible(call, first.id, call.Model, body); ok {
+		if key, keyOK := cacheKey(first.id, r.URL.Path, body); keyOK {
+			cacheCfg = cfg
+			cacheKeyStr = key
+			cacheEligible = true
+			if entry := s.cache.get(first.id, key, time.Now()); entry != nil {
+				s.serveChatCacheHit(w, r, call, first, entry)
+				return
+			}
+		}
+	}
+
 	// Registered once the candidates are decided and before the backend call,
 	// so the whole wait — a cold load included — is what an operator can see and
 	// cancel. done runs at the end of the handler rather than at the answer, so a
@@ -951,14 +1088,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx2)
 
 	var sig *loadingSignal
-	if req.Stream {
+	if call.Stream {
 		if rd, ok := first.b.(backend.Readiness); ok && !rd.Ready(first.id) {
+			// The stream opens before the model is loaded, so this is the
+			// handoff: the header must not include the wait that follows.
+			markOverhead(w, call.Started)
 			sig = startLoading(w, sanitizeHeader(first.id), sanitizeHeader(first.b.Name()))
 		}
 	}
 
-	if req.Stream {
+	if call.Stream {
 		body = ensureIncludeUsage(body)
+	}
+	if sig == nil {
+		markOverhead(w, call.Started)
 	}
 	resp, chosen, skipped, err := s.openChat(r, model, cands, body)
 
@@ -979,35 +1122,43 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		servedBy = chosen.b.Name()
 	}
 	var usage tokenUsage
+	targetID := chosen.id
+	if targetID == "" {
+		targetID = model
+	}
 	audit := func(status int) {
 		usage.normalize()
-		s.metrics.request(req.Model, status)
+		s.metrics.request(call.Model, status)
 		if usage.Total > 0 {
-			s.modelLimits.recordTokens(req.Model, usage.Total)
-			if chosen.id != "" && chosen.id != req.Model {
+			s.modelLimits.recordTokens(call.Model, usage.Total)
+			if chosen.id != "" && chosen.id != call.Model {
 				s.modelLimits.recordTokens(chosen.id, usage.Total)
 			}
+			s.recordKeyTokens(r, usage.Total)
 		}
+		s.observeAnswered(chosen.id, status, call.Started)
 		s.analytics.record(usageEvent{
 			Key:      keyName,
-			Model:    req.Model,
+			Model:    call.Model,
+			Target:   targetID,
 			Backend:  servedBy,
-			Protocol: "openai",
+			Protocol: call.Protocol,
 			Status:   status,
-			MS:       time.Since(started).Milliseconds(),
+			MS:       time.Since(call.Started).Milliseconds(),
 			Input:    usage.Input,
 			Output:   usage.Output,
 			Total:    usage.Total,
+			CostUSD:  s.costFor(s.configSnap(), targetID, call.Model, usage.Input, usage.Output),
 			Rejected: status == http.StatusTooManyRequests,
 		})
 		slog.Info("request",
 			"key", keyName,
-			"model", req.Model,
+			"model", call.Model,
 			"inflight", inflightID,
 			"served_as", chosen.id,
 			"backend", servedBy,
 			"status", status,
-			"ms", time.Since(started).Milliseconds(),
+			"ms", time.Since(call.Started).Milliseconds(),
 			"req_bytes", len(body),
 			"in_tokens", usage.Input,
 			"out_tokens", usage.Output)
@@ -1027,7 +1178,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", retryAfterErr(err))
 		}
 		if f.status == http.StatusBadGateway {
-			slog.Warn("chat failed", "model", req.Model, "skipped", skipped, "err", err)
+			slog.Warn("chat failed", "model", call.Model, "skipped", skipped, "err", err)
 		}
 		writeError(w, f.status, f.typ, f.code, f.message)
 		return
@@ -1036,7 +1187,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	defer audit(resp.StatusCode)
 
 	if len(skipped) > 0 {
-		slog.Info("route fell back", "model", req.Model, "chosen", chosen.id, "backend", servedBy, "skipped", skipped)
+		slog.Info("route fell back", "model", call.Model, "chosen", chosen.id, "backend", servedBy, "skipped", skipped)
 	}
 	// Headers only go out before the status line; after an early 200 they are
 	// already sent, naming the backend the wait was for.
@@ -1078,11 +1229,43 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if cacheEligible {
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+		if readErr != nil {
+			slog.Warn("read response failed", "err", readErr)
+		} else if len(data) > 0 {
+			usage = extractJSONUsage(data)
+			if json.Valid(data) {
+				ct := sanitizeHeader(resp.Header.Get("Content-Type"))
+				if ct == "" {
+					ct = "application/json"
+				}
+				s.cache.put(first.id, cacheCfg, cacheEntry{
+					key:         cacheKeyStr,
+					status:      http.StatusOK,
+					contentType: ct,
+					body:        data,
+					usage:       usage,
+					backend:     servedBy,
+				}, time.Now())
+			}
+		}
+		w.Header().Set("X-Modelmux-Cache", "miss")
+		w.WriteHeader(http.StatusOK)
+		if readErr == nil {
+			_, _ = w.Write(data)
+		}
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	if req.Stream {
+	if call.Stream {
 		sniffer := newSSEUsageSniffer(resp.Body)
 		streamThrough(w, sniffer)
 		usage = sniffer.usage
+		return
+	}
+	if call.HiddenParams != nil {
+		usage = s.forwardHidden(w, resp.Body, call.HiddenParams)
 		return
 	}
 	usage = s.forwardUsage(w, resp.Body)
@@ -1098,6 +1281,7 @@ func (s *Server) rerank(w http.ResponseWriter, r *http.Request)     { s.proxyMod
 // than a fallback that would return a different model's vector.
 func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string) {
 	started := time.Now()
+	w = withOverhead(w, started)
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -1169,9 +1353,54 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	if e, ok := entryFrom(r.Context()); ok {
 		keyName = e.k.Name
 	}
+	cacheCfg := config.ModelCache{}
+	cacheEligible := false
+	cacheKeyStr := ""
+	if cfgSnap := s.configSnap(); cfgSnap != nil {
+		if c, ok := cacheConfigFor(cfgSnap, model, req.Model); ok {
+			if key, keyOK := cacheKey(model, r.URL.Path, body); keyOK {
+				cacheCfg = c
+				cacheEligible = true
+				cacheKeyStr = key
+			}
+		}
+	}
 	inflightID := ""
+	var usage tokenUsage
+	cacheHit := false
+	auditBackend := b.Name()
 	audit := func(status int) {
+		usage.normalize()
+		if !cacheHit {
+			s.observeAnswered(model, status, started)
+		}
 		s.metrics.request(req.Model, status)
+		if usage.Total > 0 {
+			s.modelLimits.recordTokens(req.Model, usage.Total)
+			if model != req.Model {
+				s.modelLimits.recordTokens(model, usage.Total)
+			}
+			s.recordKeyTokens(r, usage.Total)
+		}
+		cost := 0.0
+		if !cacheHit {
+			cost = s.costFor(s.configSnap(), model, req.Model, usage.Input, usage.Output)
+		}
+		s.analytics.record(usageEvent{
+			Key:      keyName,
+			Model:    req.Model,
+			Target:   model,
+			Backend:  auditBackend,
+			Protocol: kind,
+			Status:   status,
+			MS:       time.Since(started).Milliseconds(),
+			Input:    usage.Input,
+			Output:   usage.Output,
+			Total:    usage.Total,
+			CostUSD:  cost,
+			CacheHit: cacheHit,
+			Rejected: status == http.StatusTooManyRequests,
+		})
 		slog.Info("request", "key", keyName, "model", req.Model, "kind", kind, "inflight", inflightID, "backend", b.Name(), "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
 	}
 
@@ -1188,6 +1417,31 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	// Idempotent, so this is a safety net rather than a second release.
 	defer release()
 
+	if cacheEligible {
+		if entry := s.cache.get(model, cacheKeyStr, time.Now()); entry != nil {
+			release()
+			usage = entry.usage
+			cacheHit = true
+			auditBackend = entry.backend
+			audit(http.StatusOK)
+			w.Header().Set("X-Modelmux-Cache", "hit")
+			w.Header().Set("X-Modelmux-Backend", sanitizeHeader(entry.backend))
+			ct := sanitizeHeader(entry.contentType)
+			if ct == "" {
+				ct = "application/json"
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			status := entry.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write(entry.body)
+			return
+		}
+	}
+
 	id, ctx2, done := s.inflight.track(r.Context(), model)
 	inflightID = id
 	defer done()
@@ -1201,6 +1455,7 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve embeddings")
 			return
 		}
+		markOverhead(w, started)
 		resp, err = emb.Embed(ctx2, model, body)
 	default:
 		rank, ok := b.(backend.Ranker)
@@ -1209,6 +1464,7 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 			writeError(w, http.StatusNotImplemented, "api_error", "not_supported", b.Name()+" does not serve rerank")
 			return
 		}
+		markOverhead(w, started)
 		resp, err = rank.Rerank(ctx2, model, body)
 	}
 	if err != nil {
@@ -1229,22 +1485,50 @@ func (s *Server) proxyModel(w http.ResponseWriter, r *http.Request, kind string)
 	defer resp.Body.Close()
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 
-	audit(resp.StatusCode)
-
-	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(b.Name()))
-	if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if resp.StatusCode != http.StatusOK {
+		audit(resp.StatusCode)
+		w.Header().Set("X-Modelmux-Backend", sanitizeHeader(b.Name()))
+		if ct := sanitizeHeader(resp.Header.Get("Content-Type")); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
 		return
 	}
+
+	ct := sanitizeHeader(resp.Header.Get("Content-Type"))
+	if ct == "" {
+		ct = "application/json"
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	if readErr != nil {
+		slog.Warn("read response failed", "err", readErr)
+	}
+	usage = extractJSONUsage(data)
+	if cacheEligible && readErr == nil && len(data) > 0 && json.Valid(data) {
+		s.cache.put(model, cacheCfg, cacheEntry{
+			key:         cacheKeyStr,
+			status:      http.StatusOK,
+			contentType: ct,
+			body:        data,
+			usage:       usage,
+			backend:     b.Name(),
+		}, time.Now())
+	}
+	audit(http.StatusOK)
+	w.Header().Set("X-Modelmux-Backend", sanitizeHeader(b.Name()))
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if cacheEligible {
+		w.Header().Set("X-Modelmux-Cache", "miss")
+	}
 	w.WriteHeader(http.StatusOK)
-	s.forward(w, resp.Body)
+	if readErr == nil {
+		_, _ = w.Write(data)
+	}
 }
 
 // forward copies a non-streaming answer in one piece.
@@ -1267,6 +1551,29 @@ func (s *Server) forwardUsage(w http.ResponseWriter, body io.Reader) tokenUsage 
 	}
 	_, _ = w.Write(data)
 	return extractJSONUsage(data)
+}
+
+// forwardHidden writes a non-stream answer with top-level _hidden_params added
+// for the caller that asked for them (RAG query). Usage is read from the
+// backend's original body so analytics stay identical to a plain chat.
+func (s *Server) forwardHidden(w http.ResponseWriter, body io.Reader, hidden map[string]any) tokenUsage {
+	data, err := io.ReadAll(io.LimitReader(body, maxResponseBody))
+	if err != nil {
+		slog.Warn("read response failed", "err", err)
+		return tokenUsage{}
+	}
+	usage := extractJSONUsage(data)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err == nil && obj != nil {
+		if raw, err := json.Marshal(hidden); err == nil {
+			obj["_hidden_params"] = raw
+			if merged, err := json.Marshal(obj); err == nil {
+				data = merged
+			}
+		}
+	}
+	_, _ = w.Write(data)
+	return usage
 }
 
 // streamThrough copies server-sent events as they arrive instead of waiting
@@ -1370,10 +1677,10 @@ func (s *Server) target(ctx context.Context, id string) string {
 	if !ok {
 		return s.alias(id)
 	}
-	chosen := s.pickTarget(ctx, sel)
+	chosen, pool, reason := s.pickTarget(ctx, id, sel)
 	// One line per request, so an operator can say which model a virtual id
 	// answered with and why a second request went elsewhere.
-	slog.Info("selector", "selector", id, "chosen", chosen)
+	slog.Info("selector", "selector", id, "strategy", sel.Strategy, "chosen", chosen, "pool", pool, "reason", reason)
 	return s.alias(chosen)
 }
 
@@ -1388,46 +1695,6 @@ func (s *Server) selector(id string) (config.Selector, bool) {
 	return sel, ok
 }
 
-// pickTarget chooses the model a selector answers with.
-//
-// A warm selector takes a loaded target first because that request is answered
-// now; a target whose backend only says it is ready comes next, because the
-// process is up and just the model inside it still has to load; targets[0] last,
-// because that answer never depends on what a backend can report this second.
-func (s *Server) pickTarget(ctx context.Context, sel config.Selector) string {
-	if len(sel.Targets) == 0 {
-		// Normalize refuses an empty list; a spec built in code that skipped it
-		// resolves to nothing rather than panicking on the index below.
-		return ""
-	}
-	if sel.Strategy != config.SelectorWarm {
-		return sel.Targets[0]
-	}
-	loaded := map[string]bool{}
-	list, _, _ := s.allModels(ctx)
-	for _, m := range list {
-		if m.Loaded {
-			loaded[m.ID] = true
-		}
-	}
-	for _, target := range sel.Targets {
-		if loaded[s.alias(target)] {
-			return target
-		}
-	}
-	for _, target := range sel.Targets {
-		id := s.alias(target)
-		b, err := s.resolve(ctx, id)
-		if err != nil {
-			continue
-		}
-		if rd, ok := b.(backend.Readiness); ok && rd.Ready(id) {
-			return target
-		}
-	}
-	return sel.Targets[0]
-}
-
 // alias resolves an id a client asked for to the model it names. Routing and
 // resolution use the canonical id; the requested id stays the one a log line,
 // a metric and the answer report, because that is what the caller can look up
@@ -1440,25 +1707,7 @@ func (s *Server) pickTarget(ctx context.Context, sel config.Selector) string {
 func (s *Server) alias(id string) string {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-	if s.cfg == nil {
-		return id
-	}
-	canonical := id
-	if resolved, ok := s.cfg.AliasOf(id); ok {
-		canonical = resolved
-	}
-	for i := range s.cfg.LlamaCPP {
-		l := &s.cfg.LlamaCPP[i]
-		if l.Prefix == "" {
-			continue
-		}
-		for j := range l.Models {
-			if l.Models[j].ID == canonical {
-				return l.Prefix + canonical
-			}
-		}
-	}
-	return canonical
+	return modelAlias(s.cfg, id)
 }
 
 // chatCandidates resolves a model and applies the caller's reach before a byte

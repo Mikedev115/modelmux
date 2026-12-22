@@ -10,7 +10,8 @@
 
 - `GET /v1/models` — ทุกโมเดลจากทุก backend ตัดรายการซ้ำและเติม prefix แล้ว id ที่สอง backend ให้บริการทั้งคู่จะถูกรายงานใน log และใน `/hub/v1/state` ไม่เคยถูกตัดทิ้งเงียบ ๆ
 - `POST /v1/chat/completions` — ส่งต่อไปยัง backend ที่ให้บริการโมเดลนั้น หรือไปตามรายการ candidate ของเส้นทาง แล้วสตรีมผ่านออกไปตามที่ backend ส่ง การตอบกลับมี `X-Modelmux-Backend` ซึ่งคือ backend ที่ตอบ
-- `POST /v1/embeddings` และ `POST /v1/rerank` — ให้บริการโดย backend เดียวที่รองรับ: Ollama ตอบ embeddings, llama.cpp ตอบได้ทั้งสอง, node อื่นตอบเท่าที่ตัวเองให้บริการ backend ที่ทำไม่ได้จะถูกปฏิเสธด้วย `501` แทนการแปลแบบเดา
+- `POST /v1/embeddings` และ `POST /v1/rerank` — ให้บริการโดย backend เดียวที่รองรับ: Ollama ตอบ embeddings, llama.cpp ตอบได้ทั้งสอง, node อื่นหรือเซิร์ฟเวอร์ที่รองรับ OpenAI (vLLM, SGLang) ตอบเท่าที่ตัวเองให้บริการ backend ที่ทำไม่ได้จะถูกปฏิเสธด้วย `501` แทนการแปลแบบเดา
+- **คลังความรู้ในเครื่อง (RAG)** — `POST /v1/rag/ingest`, `POST /v1/rag/query` และ `POST /v1/vector_stores/{id}/search` จัดเก็บและค้นหาข้อความภายใต้ `rag.dir` ข้าง `hub.json`: chunk และเวกเตอร์อยู่ในเครื่องนี้ ไม่มีบริการภายนอกหรือฐานข้อมูล รับเฉพาะไฟล์ข้อความและข้อความที่วาง — ไม่แยกเนื้อหา PDF หรือรูปภาพ หน้า **คลังความรู้** ใน UI ของ hub (admin) เพิ่ม แสดงรายการ ค้นหา ถามคำถามพร้อมอ้างอิง และลบ store ได้
 - **API ของ Ollama เอง** — `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat` และ `/api/generate` ตอบจาก hub เดียวกัน ดังนั้น `OLLAMA_HOST=http://<machine>:11435 ollama list` และ `ollama run` ใช้กับ hub นี้ได้ request ที่พา tools หรือรูปภาพมาจะถูกปฏิเสธด้วย `400`: การแปลงนี้ยังไม่รองรับสิ่งเหล่านั้น และการทิ้งฟิลด์ไปเงียบ ๆ จะตอบคนละคำถาม
 - `GET /hub/v1/state` — ข้อเท็จจริงของเครื่อง โมเดล งบหน่วยความจำของแต่ละ backend และเส้นทาง สำหรับ client ที่อยากรู้ก่อนจะถาม
 - `GET /` — เว็บ UI เล็ก ๆ บน state เดียวกัน: ภาพรวม, โมเดล, Backends, เส้นทาง, ตั้งค่า และทดลอง ให้บริการจากตัวไบนารี; ไม่มีขั้นตอน build และไม่มี CDN
@@ -18,7 +19,10 @@
 - **Nodes** — modelmux อีกตัวบนเครือข่ายก็คือ backend อีกหนึ่งตัว: ใช้เส้นทาง OpenAI ชุดเดียวกันและเส้นทาง state เดียวกัน จึงไม่มีโปรโตคอลที่สอง
 - **คีย์** — bearer หนึ่งตัวต่อ client แต่ละตัวจำกัดไว้ที่ backend ที่เข้าถึงได้ และอาจจำกัดจำนวน request ต่อนาทีด้วย
 - **scope ของคีย์รายโมเดล** — `keys[].scope` รับ `model:<glob>` ได้ด้วย ดังนั้น client หนึ่งตัวจึงเข้าถึง `model:qwen*` และไม่มีอย่างอื่นบน backend ที่คีย์นั้นใช้ได้; รายการจะซ่อนสิ่งที่คีย์นั้นจะถูกปฏิเสธ
-- **ตัวเลือก** — `selectors` ตั้งชื่อ id ของโมเดลเสมือนที่ชี้ไปยังโมเดลที่ตั้งค่าไว้ตัวใดตัวหนึ่งจากหลายตัว: `pin` เลือกเป้าหมายแรกเสมอ, `warm` เลือกตัวแรกที่โหลดอยู่แล้ว ดังนั้น client จึงขอ "fast" ได้ แล้ว hub จะเลือกตัวที่ว่างอยู่ในตอนนั้น
+- **ตัวเลือก** — `selectors` ตั้งชื่อ id ของโมเดลเสมือนที่ชี้ไปยังโมเดลที่ตั้งค่าไว้ตัวใดตัวหนึ่งจากหลายตัว: `pin` เลือกเป้าหมายแรกเสมอ, `warm` เลือกตัวแรกที่โหลดอยู่แล้ว, `least_busy` เลือกเป้าหมายที่มี request กำลังทำงานน้อยที่สุด, `latency` เลือก latency ล่าสุดต่ำที่สุด และ `round_robin` วนตามลำดับเป้าหมาย สามตัวหลังใช้ `model_settings.<id>.priority` (ค่ามากกว่าก่อน) ดังนั้น client จึงขอ "fast" ได้ แล้ว hub จะเลือกตัวที่พร้อมในตอนนั้น
+- **ราคา ค่าใช้จ่าย และงบ** — `model_settings.<id>.pricing` ประกาศ USD ต่อล้าน input/output token; `GET /hub/v1/analytics` รายงาน `cost_usd`, `cache_hits` และค่าใช้จ่ายต่อโมเดล ต่อคีย์ และต่อ series คีย์จำกัด request (`rpm`, `daily_requests`), token (`tpm`, `daily_tokens`) และค่าใช้จ่ายรายเดือน (`monthly_usd`) ได้; การปฏิเสธเป็น `429` พร้อม code เช่น `key_tpm_limit` หรือ `key_monthly_budget` และ `Retry-After`
+- **Response cache** — `model_settings.<id>.cache` เปิดแคชแบบจับคู่ตรง (`ttl`, `max_entries`, `max_bytes`) สำหรับแชทแบบไม่สตรีมที่ effective temperature 0, embeddings และ rerank คำตอบที่เข้าเงื่อนไขมี `X-Modelmux-Cache: hit|miss`; cache hit ไม่มีค่าใช้จ่ายแต่ยังนับ token
+- **Header overhead ของ gateway** — `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`, `/v1/rerank`, `/v1/responses` และ `/v1/rag/query` มี `X-Modelmux-Overhead-Ms` คือจำนวนมิลลิวินาทีก่อนส่ง request ต่อให้ backend นิยามและวิธีวัด: [`docs/benchmarks.md`](docs/benchmarks.md)
 - **คลาวด์เป็นตัวสำรอง** — อะแดปเตอร์ Anthropic และ Google แปลงไปและกลับกับรูปแบบ OpenAI คีย์ของพวกมันอยู่ใน environment ของเครื่องนี้เท่านั้น
 - **รอแทนที่จะปฏิเสธ** — เมื่อ `budget_mb` ถูกถืออยู่โดยโมเดลที่ยังตอบอยู่ โมเดลใหม่จะรอคิวให้ตัวใดตัวหนึ่งว่างก่อน แทนที่จะถูกปฏิเสธด้วย `503` เพราะหน่วยความจำที่ใกล้จะว่างแล้ว มีเพียงโมเดลที่ใหญ่กว่าทั้งงบเท่านั้นที่ถูกปฏิเสธ
 - **โมเดลที่ต้องโหลดก่อนจะบอกให้รู้** — request แบบสตรีมสำหรับโมเดลที่ต้องโหลดก่อนจะได้รับ `X-Modelmux-Loading: 1` และคอมเมนต์ `: loading <model>` ในสตรีมจนกว่า token แรกจะมา ดังนั้น client จึงบอกได้ว่า "กำลังโหลด" แทนที่จะแสดง spinner เปล่า ๆ โดยไม่อธิบายอะไร
@@ -30,7 +34,14 @@
   /hub/v1/models/{id}/unload` ปล่อยหน่วยความจำของโมเดลหนึ่งทันทีแทนที่จะรอถึง idle timeout ของมัน
 - **`modelmux schema`** — JSON Schema ของ `hub.json` สำหรับ editor หรือ agent ที่ต้องเขียนไฟล์โดยไม่เดา
 
-ไม่มีในนี้: มันไม่ดาวน์โหลดโมเดล (`ollama pull`, `-hf`, `lms get` ทำอยู่แล้ว) ไม่ได้ทำ inference เอง ไม่มี RAG และไม่มีการ discovery อัตโนมัติ
+ไม่มีในนี้: มันไม่ดาวน์โหลดโมเดล (`ollama pull`, `-hf`, `lms get` ทำอยู่แล้ว) ไม่ได้ทำ inference เอง และไม่มีการ discovery อัตโนมัติ ส่วน RAG เป็นแบบในเครื่องและข้อความเท่านั้น (ข้อความถูกตัดเป็น chunk, สร้าง embedding และเก็บภายใต้ `rag.dir`; ไม่มี PDF หรือรูปภาพ)
+
+## ติดตั้ง
+
+ไฟล์ในหน้า Release มี `modelmux-setup.exe` (Windows, ระดับผู้ใช้ ไม่ต้อง
+ยกระดับสิทธิ์), `modelmux_<version>_amd64.deb` (Debian/Ubuntu) และ
+`modelmux-linux-amd64-portable.tar.gz` — รายละเอียด สวิตช์โหมดเงียบ และคำสั่ง
+บิลด์อยู่ใน [`docs/install.md`](docs/install.md)
 
 ## เริ่มต้นอย่างเร็ว (Windows, ติดตั้ง Ollama ไว้แล้ว)
 
@@ -64,6 +75,7 @@ curl.exe -N -X POST http://127.0.0.1:11435/v1/chat/completions `
 | `modelmux init` | เขียน `hub.json` ตั้งต้น |
 | `modelmux validate` | ตรวจไฟล์ |
 | `modelmux doctor` | บิลด์ทุก backend, probe แต่ละตัว, แสดง GGUF ที่หายไป |
+| `modelmux path add\|remove` | เพิ่ม/เอาโฟลเดอร์นี้ใน PATH ของผู้ใช้บน Windows (ตัวติดตั้งเรียกให้) |
 | `modelmux backends list\|add\|rm\|test` | ครั้งละหนึ่งรายการ, hub ที่กำลังทำงานจะใช้การเปลี่ยนแปลงทันที |
 | `modelmux keys list\|add\|rm` | credential ที่ client ส่งมา |
 | `modelmux routes list\|add\|rm` | candidate ไหนบ้างที่ให้บริการชื่อโมเดลหนึ่ง |
@@ -86,9 +98,12 @@ backend ถูกนำไปใช้ผ่านเส้นทาง admin �
 | `nodes[]` | `name`, `base_url`, `key_env`, `prefix` modelmux อีกตัว; นับเป็น remote เสมอ |
 | `anthropic[]` | `name`, `key_env`, `base_url`, `prefix`, `version`, `max_tokens`, `models[]` |
 | `google[]` | `name`, `key_env`, `base_url`, `prefix`, `max_tokens`, `models[]` |
-| `openai[]` | `name`, `base_url` (root ของ API รวมเวอร์ชัน เช่น `http://127.0.0.1:10100/inference/v1`), `key_env`, `prefix`, `remote` เซิร์ฟเวอร์ที่รองรับ OpenAI (Magnitude, LM Studio, vLLM); hub ไม่เคยเริ่มมัน; โมเดลอ่านจาก `GET {base_url}/models` |
-| `routes[]` | `model` ที่ client ขอ, `chain[]` ของ id ของ candidate, `on[]` ของ trigger |
-| `keys[]` | `name`, `token_env`, `scope[]` (`local`, `remote`, `admin` หรือชื่อ backend), `rpm`, `daily_requests` |
+| `openai[]` | `name`, `base_url` (root ของ API รวมเวอร์ชัน เช่น `http://127.0.0.1:10100/inference/v1`), `key_env`, `prefix`, `remote`, `models[]`, `capabilities[]` เซิร์ฟเวอร์ที่รองรับ OpenAI (vLLM, SGLang, Magnitude, LM Studio); hub ไม่เคยเริ่มมัน; โมเดลอ่านจาก `GET {base_url}/models` |
+| `routes[]` | `model` ที่ client ขอ, `chain[]` ของ id ของ candidate, `on[]` ของ trigger (`start_failed`, `http_error`, `empty_response`) |
+| `keys[]` | `name`, `token_env`, `scope[]` (`local`, `remote`, `admin` หรือชื่อ backend), `rpm`, `daily_requests`, `tpm`, `daily_tokens`, `monthly_usd` |
+| `model_settings[]` | override ต่อโมเดลแบบ live: `enabled`, `aliases`, `max_context`, `temperature`, `max_tokens`, `priority`, `pricing` (`input_per_mtok`, `output_per_mtok`), `cache` (`ttl`, `max_entries`, `max_bytes`) |
+| `selectors.<name>` | id ของโมเดลเสมือน: `strategy` (`pin`, `warm`, `least_busy`, `latency`, `round_robin`) และ `targets[]` |
+| `rag` | `dir` (ค่าเริ่มต้น `rag` ข้าง `hub.json`), `default_embedding_model`, `chunk_chars` (ค่าเริ่มต้น 2000), `chunk_overlap_chars` (ค่าเริ่มต้น 200), `max_file_bytes` (ค่าเริ่มต้น 10 MiB) |
 
 `prefix` (`"desk:"`) ทำให้ id ของ backend อยู่ในเนมสเปซ: client เห็น `desk:qwen3-4b` แต่ backend ถูกขอ `qwen3-4b` สองเครื่องที่ให้บริการ GGUF เดียวกันจึงแยกจากกันได้
 
@@ -111,7 +126,7 @@ backend ถูกนำไปใช้ผ่านเส้นทาง admin �
 ]
 ```
 
-`on` **ว่างโดยค่าเริ่มต้น และค่าว่างหมายถึงไม่เคยเลย**: request จะออกจากเครื่องนี้ได้เฉพาะตามเส้นทางที่ระบุไว้เท่านั้น trigger มี `start_failed` (backend เริ่มไม่ได้หรือปฏิเสธการเชื่อมต่อ) และ `http_error` (backend ตอบสถานะที่ไม่ใช่ 200 ก่อนส่งอะไรเลย) ไม่ทางใดก็ทางหนึ่ง hub จะไปต่อตัวถัดไป**เฉพาะก่อนไบต์แรกเท่านั้น**; เมื่อ backend เริ่มตอบแล้ว ตัวเลือกนั้นเป็นที่สิ้นสุด เพราะ token ของสองโมเดลในสตรีมเดียวไม่ใช่คำตอบที่ถูกถามมา
+`on` **ว่างโดยค่าเริ่มต้น และค่าว่างหมายถึงไม่เคยเลย**: request จะออกจากเครื่องนี้ได้เฉพาะตามเส้นทางที่ระบุไว้เท่านั้น trigger มี `start_failed` (backend เริ่มไม่ได้หรือปฏิเสธการเชื่อมต่อ), `http_error` (backend ตอบสถานะที่ไม่ใช่ 200 ก่อนส่งอะไรเลย) และ `empty_response` (คำตอบไม่มีเนื้อหาที่ใช้ได้) ไม่ทางใดก็ทางหนึ่ง hub จะไปต่อตัวถัดไป**เฉพาะก่อนไบต์แรกเท่านั้น**; เมื่อ backend เริ่มตอบแล้ว ตัวเลือกนั้นเป็นที่สิ้นสุด เพราะ token ของสองโมเดลในสตรีมเดียวไม่ใช่คำตอบที่ถูกถามมา
 
 `scope` เป็น local อย่างเดียวเมื่อว่าง คีย์ที่ไม่มี `remote` จึงไปถึง node, บัญชี Anthropic หรือบัญชี Google ไม่ได้ แม้เส้นทางจะชี้ไปที่นั่น
 
@@ -126,6 +141,7 @@ backend ถูกนำไปใช้ผ่านเส้นทาง admin �
 - **Backends** — การ์ดหนึ่งใบต่อหนึ่งรายการใน `hub.json`: local หรือ remote, หน่วยความจำที่มันถืออยู่เทียบกับ `budget_mb` และคำเตือนเมื่อมันไม่มีโมเดลในรายการ ฟอร์มแก้ไขครอบคลุมทุกฟิลด์ของ backend ทุก kind รวมถึงโมเดล llama.cpp ที่ซ้อนอยู่, env, filters และ metadata
 - **เส้นทาง** — candidate ของแต่ละเส้นทางตามลำดับ, trigger ของ fallback และกรอบคำเตือนบน candidate ที่อยู่นอกเครื่องนี้
 - **การตั้งค่า** — ฟอร์มเฉพาะ admin สำหรับตัวฟังของ hub (`bind`, `token_env`, `tls_cert`, `tls_key`, `allow_plaintext`), คีย์, เส้นทาง และตัวเลือก; คีย์จะแสดงเฉพาะชื่อ `token_env` ของมันและไม่เคยแสดง token คีย์ที่ไม่ใช่ admin จะเห็นสรุปแบบอ่านอย่างเดียว backend ยังมีผลทันที; สี่อย่างนี้ตอบ `restart_required` และมีผลเมื่อ modelmux รีสตาร์ต
+- **คลังความรู้** — มุมมอง admin ของ vector store ในเครื่อง: เพิ่มไฟล์ข้อความหรือข้อความที่วาง ดูรายการไฟล์และจำนวน chunk ค้นหา ถามโมเดลแชทพร้อมอ้างอิง และลบ store ได้
 - **ทดลอง** — เลือกโมเดลแชท ส่งคำถาม แล้วอ่านคำตอบพร้อม backend ที่ผลิตคำตอบและเวลาที่ใช้ (`stream: false` ดังนั้นโมเดลที่ยังไม่โหลดจะแสดง "กำลังรอ token แรก" จนกว่าจะตอบ) รายการจะตัดโมเดลที่ตอบแชทไม่ได้ออก การกดส่งครั้งแรกจึงไม่ล้มเหลวเพราะโมเดลนั้น
 
 ปุ่ม **มืด** / **สว่าง** บนส่วนหัวสลับชุดสีและจำตัวเลือกไว้ในเบราว์เซอร์นี้; ถ้ายังไม่ได้เลือก หน้าจะเริ่มในธีมมืดแทนที่จะตามการตั้งค่าของระบบ
@@ -166,7 +182,7 @@ backend ถูกนำไปใช้ผ่านเส้นทาง admin �
 - tool calling, image parts และ audio parts ถูก**ปฏิเสธด้วย 400** โดยอะแดปเตอร์ Anthropic และ Google การแปลอย่างไม่ดีจะตอบเป็นอีกคำถามหนึ่ง; error ไม่ทำเช่นนั้น
 - `ram_mb` ถูกประกาศไว้ ไม่ได้ถูกตรวจวัด llama.cpp offload โมเดลบางส่วน ดังนั้นตัวเลขจริงจึงไม่ใช่ทั้งขนาดไฟล์และหน่วยความจำว่างของไดรเวอร์ โมเดลที่ไม่มี `ram_mb` จะไม่นับรวมกับ `budget_mb` และคำเตือนตอนเริ่มจะระบุชื่อ backend เมื่อมีหลายโมเดลที่ไม่มีงบ
 - งบครอบคลุมโมเดล llama.cpp บนเครื่องที่รันมัน Ollama จัดการหน่วยความจำของตัวเอง
-- มีเส้นทาง OpenAI เพียงห้าเส้นทาง: `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` และ `/v1/responses` (ส่งต่อไปโดยไม่แปล) ไม่มี `/v1/completions`; โมเดล embedding เช่น `bge-m3` ถูกเรียกผ่าน `/v1/embeddings` เมื่อ backend ของมันให้บริการ embeddings (Ollama ทำได้) และ backend ที่ทำไม่ได้จะได้ `501` ไม่ใช่การแปล
+- มีเส้นทาง OpenAI เพียงห้าเส้นทาง: `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` และ `/v1/responses` (ส่งต่อไปโดยไม่แปล) นอกเหนือจากเส้นทาง RAG ในเครื่องด้านบน ไม่มี `/v1/completions`; โมเดล embedding เช่น `bge-m3` ถูกเรียกผ่าน `/v1/embeddings` เมื่อ backend ของมันให้บริการ embeddings (Ollama ทำได้) และ backend ที่ทำไม่ได้จะได้ `501` ไม่ใช่การแปล
 - รูปแบบ Ollama ครอบคลุมเฉพาะการอ่านและแชท `/api/embed`, `/api/pull`, `/api/delete`, `/api/create` และส่วน tool หรือรูปภาพยังไม่ได้ทำ ดังนั้น client ที่ต้องการสิ่งเหล่านั้นยังต้องคุยกับ Ollama เอง
 - TLS คือใบรับรองที่คุณจัดหาเอง: ไม่มี ACME, ไม่มีการหมุนเวียน ไฟล์ที่หมดอายุคือ hub ที่หยุดตอบ
 - เว็บ UI โพลล์ `/hub/v1/state` ทุกสามวินาทีขณะแท็บมองเห็นอยู่ และไม่วาดใหม่เมื่อไม่มีอะไรเปลี่ยน แท็บที่เปิดค้างจึงกินทรัพยากรน้อย

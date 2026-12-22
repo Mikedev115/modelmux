@@ -15,6 +15,7 @@ import { buildClientSnippet, render as connectPage } from '/ui/views/connect.js'
 import { render as models } from '/ui/views/models.js';
 import { render as backends } from '/ui/views/backends.js';
 import { render as routes } from '/ui/views/routes.js';
+import { render as knowledge } from '/ui/views/knowledge.js';
 import { render as analyticsPage } from '/ui/views/analytics.js';
 import { render as settings } from '/ui/views/settings.js';
 import { render as tryPage } from '/ui/views/try.js';
@@ -25,6 +26,7 @@ const PAGES = {
   '/models': { key: 'nav_models', view: models },
   '/backends': { key: 'nav_backends', view: backends },
   '/routes': { key: 'nav_routes', view: routes },
+  '/knowledge': { key: 'nav_knowledge', view: knowledge },
   '/analytics': { key: 'nav_analytics', view: analyticsPage },
   '/settings': { key: 'nav_settings', view: settings },
   '/try': { key: 'nav_try', view: tryPage },
@@ -399,7 +401,11 @@ async function loadMeta() {
 
 async function load() {
   if (authPaused) return;
+  const sentKey = state.key;
   const res = await api('/hub/v1/state');
+  // A key set while this was in flight makes the refusal old news; pausing on
+  // it would leave the page locked with a good key in hand.
+  if (res.status === 401 && sentKey !== state.key) return;
   if (res.status === 401) {
     state.keyRequired = true;
     state.data = null;

@@ -22,6 +22,10 @@ func commandFor(ctx context.Context, bin string, args []string) *exec.Cmd {
 	return cmd
 }
 
+// guardTree has nothing to do: the job from SetupTreeCleanup already ends every
+// spawned process with the hub.
+func guardTree(*exec.Cmd) (release func(), err error) { return func() {}, nil }
+
 // gracefulSignal asks taskkill to close the process and its children without
 // /f. A console program can refuse, which is why Stop falls back to forceKill.
 func gracefulSignal(cmd *exec.Cmd) error {

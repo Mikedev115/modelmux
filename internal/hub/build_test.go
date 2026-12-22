@@ -608,3 +608,53 @@ func mustJSON(v any) string {
 	}
 	return string(raw)
 }
+
+// The optional interfaces must survive the prefix and remote wrappers, and the
+// server must be asked for its own id: vLLM answers 404 to any other name.
+func TestBuildOpenAIServesEmbeddingsAndRerankThroughWrappers(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"org/m1","max_model_len":512}]}`)
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model != "org/m1" {
+			t.Errorf("%s asked for %q, want org/m1", r.URL.Path, req.Model)
+		}
+		if r.URL.Path == "/v1/rerank" {
+			_, _ = io.WriteString(w, `[{"index":0,"score":0.5}]`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer ts.Close()
+
+	b, err := BuildOne("openai", json.RawMessage(`{"name":"sgl","base_url":`+mustJSON(ts.URL+"/v1")+`,"prefix":"sgl:","remote":true,"capabilities":["embedding","rerank"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := b.Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 || models[0].ContextLength != 512 || strings.Join(models[0].Capabilities, ",") != "embedding,rerank" {
+		t.Fatalf("models = %+v", models)
+	}
+	body := []byte(`{"model":"sgl:org/m1"}`)
+	resp, err := b.(backend.Embedder).Embed(context.Background(), "sgl:org/m1", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp, err = b.(backend.Ranker).Rerank(context.Background(), "sgl:org/m1", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, _ := io.ReadAll(resp.Body); !strings.Contains(string(got), `"relevance_score":0.5`) {
+		t.Fatalf("rerank = %s, want the Jina shape", got)
+	}
+}

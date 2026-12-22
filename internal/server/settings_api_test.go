@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mikedev115/modelmux/internal/config"
 )
@@ -106,7 +107,7 @@ func TestSettingsAPIWithoutKeysAllowsLoopbackOnly(t *testing.T) {
 		t.Fatalf("loopback config read got %d: %s", rec.Code, rec.Body)
 	}
 	writes := []struct{ method, path, body string }{
-		{http.MethodPost, "/hub/v1/keys", `{"name":"laptop","token_env":"LAPTOP_TOKEN","scope":["local"]}`},
+		{http.MethodPost, "/hub/v1/keys", `{"name":"laptop","token_env":"LAPTOP_TOKEN","scope":["local","admin"]}`},
 		{http.MethodDelete, "/hub/v1/keys/laptop", ""},
 		{http.MethodPost, "/hub/v1/routes", `{"model":"qwen","chain":["m1"],"on":[]}`},
 		{http.MethodDelete, "/hub/v1/routes/qwen", ""},
@@ -355,4 +356,217 @@ func TestBackendWritesKeepTheirLiveResponse(t *testing.T) {
 	if resp["ok"] != true || len(resp) != 1 {
 		t.Fatalf("backend save answer = %s, want exactly ok:true (live swap, no restart_required)", rec.Body)
 	}
+}
+
+func TestModelSettingSavePricingAndCacheRoundTripAndClear(t *testing.T) {
+	cfg := modelSettingsConfig(t)
+	path := writeConfig(t, cfg)
+	s := hubServer(t, path, cfg, nil)
+
+	// Seed a cache entry under the old (uncached) configuration so the save
+	// path's cache refresh is observable even before the first request.
+	s.cache.put("m1", config.ModelCache{TTL: "1m", MaxEntries: 4, MaxBytes: 4096}, cacheEntry{key: "seed", status: http.StatusOK, body: []byte(`{}`)}, time.Now())
+
+	body := `{"pricing":{"input_per_mtok":0.25,"output_per_mtok":1.5},"cache":{"ttl":"30s","max_entries":16,"max_bytes":2048}}`
+	rec := doFrom(t, s, http.MethodPost, "/hub/v1/models/m1/settings", "", body, loopbackAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("modelSettingSave = %d %s", rec.Code, rec.Body)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := saved.ModelSettings["m1"]
+	if ms.Pricing == nil || ms.Pricing.InputPerMtok != 0.25 || ms.Pricing.OutputPerMtok != 1.5 {
+		t.Fatalf("saved pricing = %+v", ms.Pricing)
+	}
+	if ms.Cache == nil || ms.Cache.TTL != "30s" || ms.Cache.MaxEntries != 16 || ms.Cache.MaxBytes != 2048 {
+		t.Fatalf("saved cache = %+v", ms.Cache)
+	}
+	if e := s.cache.get("m1", "seed", time.Now()); e != nil {
+		t.Fatal("modelSettingSave did not clear the model's old cache entries")
+	}
+
+	// Absent pricing/cache clears the replacement setting entirely.
+	rec = doFrom(t, s, http.MethodPost, "/hub/v1/models/m1/settings", "", `{}`, loopbackAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear modelSettingSave = %d %s", rec.Code, rec.Body)
+	}
+	saved, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms, ok := saved.ModelSettings["m1"]; ok && (ms.Pricing != nil || ms.Cache != nil) {
+		t.Fatalf("cleared setting = %+v", ms)
+	}
+}
+
+func TestKeyGenerateAndKeySaveAcceptBudgets(t *testing.T) {
+	cfg := modelSettingsConfig(t)
+	path := writeConfig(t, cfg)
+	s := hubServer(t, path, cfg, nil)
+
+	rec := doFrom(t, s, http.MethodPost, "/hub/v1/keys/generate", "",
+		`{"name":"budgeted","scope":["local","admin"],"rpm":10,"tpm":12000,"daily_tokens":50000,"monthly_usd":12.5}`, loopbackAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("keyGenerate = %d %s", rec.Code, rec.Body)
+	}
+	var gen struct {
+		Ok     bool           `json:"ok"`
+		Key    string         `json:"key"`
+		Record config.KeySpec `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &gen); err != nil {
+		t.Fatal(err)
+	}
+	if !gen.Ok || !strings.HasPrefix(gen.Key, "mmx_live_") {
+		t.Fatalf("generate response = %+v", gen)
+	}
+	if gen.Record.TPM != 12000 || gen.Record.DailyTokens != 50000 || gen.Record.MonthlyUSD != 12.5 {
+		t.Fatalf("generated record budgets = tpm %d daily %d usd %v", gen.Record.TPM, gen.Record.DailyTokens, gen.Record.MonthlyUSD)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, k := range saved.Keys {
+		if k.Name == "budgeted" {
+			found = true
+			if k.TPM != 12000 || k.DailyTokens != 50000 || k.MonthlyUSD != 12.5 {
+				t.Fatalf("saved generated key budgets = %+v", k)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("generated key missing from hub.json")
+	}
+
+	rec = doFrom(t, s, http.MethodPost, "/hub/v1/keys", gen.Key,
+		`{"name":"laptop","token_env":"LAPTOP_TOKEN","scope":["local"],"tpm":1000,"daily_tokens":2000,"monthly_usd":3.5}`, loopbackAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("keySave = %d %s", rec.Code, rec.Body)
+	}
+	saved, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found = false
+	for _, k := range saved.Keys {
+		if k.Name == "laptop" {
+			found = true
+			if k.TPM != 1000 || k.DailyTokens != 2000 || k.MonthlyUSD != 3.5 {
+				t.Fatalf("saved keySave budgets = %+v", k)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("keySave key missing from hub.json")
+	}
+}
+
+func TestAnalyticsKeyRowsCarryBudgetAndCostFields(t *testing.T) {
+	cfg := &config.Config{ModelSettings: map[string]config.ModelSetting{
+		"m1": {Pricing: &config.ModelPricing{InputPerMtok: 1000, OutputPerMtok: 2000}},
+	}}
+	s := budgetServer(t, Key{Name: "laptop", Token: "k1", TPM: 1000, DailyTokens: 5000, MonthlyUSD: 10}, cfg, budgetChatBackend(3, 2))
+
+	rec := do(t, s, http.MethodPost, "/v1/chat/completions", "k1", chatBody())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat = %d %s", rec.Code, rec.Body)
+	}
+	anRec := do(t, s, http.MethodGet, "/hub/v1/analytics?range=24h", "k1", "")
+	if anRec.Code != http.StatusOK {
+		t.Fatalf("analytics = %d %s", anRec.Code, anRec.Body)
+	}
+	var an analyticsResponse
+	if err := json.Unmarshal(anRec.Body.Bytes(), &an); err != nil {
+		t.Fatal(err)
+	}
+	if an.CostUSD != 0.007 || an.CacheHits != 0 || len(an.Keys) != 1 {
+		t.Fatalf("analytics totals = %+v", an)
+	}
+	row := an.Keys[0]
+	if row.Name != "laptop" || row.Requests != 1 || row.TotalTokens != 5 || row.CostUSD != 0.007 {
+		t.Fatalf("key row basics = %+v", row)
+	}
+	if row.TPMLimit != 1000 || row.TPMUsed != 5 || row.DailyTokensLimit != 5000 || row.DailyTokensUsed != 5 ||
+		row.MonthlyUSDLimit != 10 || row.MonthlyUSDUsed != 0.007 {
+		t.Fatalf("key row budgets = %+v", row)
+	}
+}
+
+func TestGatewaySaveRagRoundTripAndInvalidBound(t *testing.T) {
+	cfg := modelSettingsConfig(t)
+	path := writeConfig(t, cfg)
+	s := hubServer(t, path, cfg, nil)
+
+	body := `{"rag":{"dir":"docs","default_embedding_model":"bge","chunk_chars":512,"chunk_overlap_chars":32,"max_file_bytes":4096}}`
+	rec := doFrom(t, s, http.MethodPost, "/hub/v1/gateway", "", body, loopbackAddr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gatewaySave rag = %d %s", rec.Code, rec.Body)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Rag == nil || saved.Rag.Dir != "docs" || saved.Rag.DefaultEmbeddingModel != "bge" ||
+		saved.Rag.ChunkChars != 512 || saved.Rag.ChunkOverlapChars != 32 || saved.Rag.MaxFileBytes != 4096 {
+		t.Fatalf("saved rag = %+v", saved.Rag)
+	}
+
+	bad := doFrom(t, s, http.MethodPost, "/hub/v1/gateway", "", `{"rag":{"chunk_chars":64}}`, loopbackAddr)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid rag bound = %d %s, want 400", bad.Code, bad.Body)
+	}
+	if msg := errorCode(t, bad); msg.Code != "invalid_config" {
+		t.Fatalf("invalid rag code = %+v, want invalid_config", msg)
+	}
+	saved, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Rag == nil || saved.Rag.Dir != "docs" || saved.Rag.ChunkChars != 512 {
+		t.Fatalf("invalid rag write changed the saved config: %+v", saved.Rag)
+	}
+}
+
+func TestConfigViewIncludesEffectiveRagSettings(t *testing.T) {
+	readView := func(t *testing.T, cfg *config.Config) config.RagConfig {
+		t.Helper()
+		path := writeConfig(t, cfg)
+		s := hubServer(t, path, cfg, nil)
+		rec := doFrom(t, s, http.MethodGet, "/hub/v1/config", "", "", loopbackAddr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /hub/v1/config = %d %s", rec.Code, rec.Body)
+		}
+		var view struct {
+			Rag *config.RagConfig `json:"rag"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		if view.Rag == nil {
+			t.Fatalf("config view has no rag object: %s", rec.Body)
+		}
+		return *view.Rag
+	}
+
+	t.Run("defaults when hub.json has no rag block", func(t *testing.T) {
+		got := readView(t, modelSettingsConfig(t))
+		want := config.RagConfig{Dir: "rag", ChunkChars: 2000, ChunkOverlapChars: 200, MaxFileBytes: 10485760}
+		if got != want {
+			t.Fatalf("rag = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("configured values", func(t *testing.T) {
+		cfg := modelSettingsConfig(t)
+		cfg.Rag = &config.RagConfig{Dir: "docs", DefaultEmbeddingModel: "nomic-embed-text", ChunkChars: 1500, ChunkOverlapChars: 100, MaxFileBytes: 2097152}
+		got := readView(t, cfg)
+		want := config.RagConfig{Dir: "docs", DefaultEmbeddingModel: "nomic-embed-text", ChunkChars: 1500, ChunkOverlapChars: 100, MaxFileBytes: 2097152}
+		if got != want {
+			t.Fatalf("rag = %+v, want %+v", got, want)
+		}
+	})
 }

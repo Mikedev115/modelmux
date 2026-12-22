@@ -32,6 +32,7 @@ func TestInflightCancelStopsOneRequest(t *testing.T) {
 	go func() {
 		defer close(done)
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1"}`))
+		req.Host = hubHost
 		req.Header.Set("Authorization", "Bearer sesame")
 		s.Handler().ServeHTTP(rec, req)
 	}()

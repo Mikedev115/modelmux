@@ -34,7 +34,9 @@ function hasSetting(m) {
     || s.max_context > 0
     || s.temperature !== undefined
     || s.max_tokens > 0
-    || s.priority !== 0,
+    || s.priority !== 0
+    || (s.pricing && (s.pricing.input_per_mtok > 0 || s.pricing.output_per_mtok > 0))
+    || s.cache,
   );
 }
 
@@ -264,6 +266,68 @@ export function render(root, state) {
       disabled: !admin,
       'data-field': 'priority',
     });
+    const pricing = setting.pricing || null;
+    const cacheCfg = setting.cache || null;
+    const priceInInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '0.01',
+      value: pricing && pricing.input_per_mtok !== undefined && pricing.input_per_mtok !== null ? String(pricing.input_per_mtok) : '',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'input_per_mtok',
+    });
+    const priceOutInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '0.01',
+      value: pricing && pricing.output_per_mtok !== undefined && pricing.output_per_mtok !== null ? String(pricing.output_per_mtok) : '',
+      placeholder: '0',
+      disabled: !admin,
+      'data-field': 'output_per_mtok',
+    });
+    let cacheOn = Boolean(cacheCfg);
+    const cacheToggle = el('input', { type: 'checkbox' });
+    cacheToggle.checked = cacheOn;
+    cacheToggle.disabled = !admin;
+    const cacheTtlInput = el('input', {
+      type: 'text',
+      class: 'mono',
+      value: cacheCfg && cacheCfg.ttl ? String(cacheCfg.ttl) : '5m',
+      placeholder: '5m',
+      disabled: !admin || !cacheOn,
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'data-field': 'ttl',
+    });
+    const cacheEntriesInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '1',
+      value: cacheCfg && cacheCfg.max_entries ? String(cacheCfg.max_entries) : '128',
+      placeholder: '128',
+      disabled: !admin || !cacheOn,
+      'data-field': 'max_entries',
+    });
+    const cacheMiB = cacheCfg && cacheCfg.max_bytes ? Number((cacheCfg.max_bytes / 1048576).toFixed(4)) : 8;
+    const cacheBytesInput = el('input', {
+      type: 'number',
+      min: '0',
+      step: '0.5',
+      value: String(cacheMiB),
+      placeholder: '8',
+      disabled: !admin || !cacheOn,
+      'data-field': 'max_bytes',
+    });
+    const updateCacheFields = () => {
+      cacheTtlInput.disabled = !admin || !cacheOn;
+      cacheEntriesInput.disabled = !admin || !cacheOn;
+      cacheBytesInput.disabled = !admin || !cacheOn;
+    };
+    cacheToggle.addEventListener('change', () => {
+      cacheOn = cacheToggle.checked;
+      updateCacheFields();
+    });
 
     formWrap.replaceChildren(
       el('div', { class: 'model-edit-group', 'data-field': 'model_settings' },
@@ -291,7 +355,23 @@ export function render(root, state) {
         el('div', { class: 'form-grid' },
           el('label', { class: 'field' }, el('span', { text: t('models_temp_label') }), tempInput),
           el('label', { class: 'field' }, el('span', { text: t('models_max_tok_label') }), maxTokInput),
-          el('label', { class: 'field' }, el('span', { text: t('models_priority_label') }), prioInput))),
+          el('label', { class: 'field' }, el('span', { text: t('models_priority_label') }), prioInput, el('small', { class: 'field-hint', text: t('models_priority_help') })))),
+      el('div', { class: 'model-edit-group', 'data-field': 'pricing' },
+        el('div', { class: 'model-edit-head' },
+          el('strong', { text: t('models_pricing_title') })),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field' }, el('span', { text: t('models_pricing_in') }), priceInInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_pricing_out') }), priceOutInput)),
+        el('p', { class: 'field-hint spaced-sm', text: t('models_pricing_help') })),
+      el('div', { class: 'model-edit-group', 'data-field': 'cache' },
+        el('div', { class: 'model-edit-head' },
+          el('strong', { text: t('models_cache_title') }),
+          el('label', { class: 'model-check-inline' }, cacheToggle, el('span', { text: t('models_cache_enable') }))),
+        el('div', { class: 'form-grid' },
+          el('label', { class: 'field' }, el('span', { text: t('models_cache_ttl') }), cacheTtlInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_cache_entries') }), cacheEntriesInput),
+          el('label', { class: 'field' }, el('span', { text: t('models_cache_size') }), cacheBytesInput)),
+        el('p', { class: 'field-hint spaced-sm', text: t('models_cache_help') })),
     );
 
     const actions = [];
@@ -358,17 +438,49 @@ export function render(root, state) {
       const saveBtn = el('button', { type: 'button', class: 'primary', text: t('models_save_btn') });
       saveBtn.addEventListener('click', async () => {
         statusMsg.hidden = true;
+        const failMsg = (msg) => {
+          statusMsg.textContent = msg;
+          statusMsg.className = 'status bad';
+          statusMsg.hidden = false;
+        };
         const tempRaw = tempInput.value.trim();
         let tempVal = null;
         if (tempRaw !== '') {
           const parsed = Number(tempRaw);
           if (Number.isNaN(parsed) || parsed < 0 || parsed > 2) {
-            statusMsg.textContent = t('models_temp_invalid');
-            statusMsg.className = 'status bad';
-            statusMsg.hidden = false;
+            failMsg(t('models_temp_invalid'));
             return;
           }
           tempVal = parsed;
+        }
+        const readNum = (raw, label, integer) => {
+          const s = String(raw).trim();
+          if (s === '') return { value: 0 };
+          const n = Number(s);
+          if (!Number.isFinite(n) || n < 0 || (integer && Math.floor(n) !== n)) {
+            return { error: t(integer ? 's_invalid_int' : 's_invalid_number', label) };
+          }
+          return { value: n };
+        };
+        const priceIn = readNum(priceInInput.value, t('models_pricing_in'), false);
+        if (priceIn.error) { failMsg(priceIn.error); return; }
+        const priceOut = readNum(priceOutInput.value, t('models_pricing_out'), false);
+        if (priceOut.error) { failMsg(priceOut.error); return; }
+        const pricingVal = priceIn.value > 0 || priceOut.value > 0
+          ? { input_per_mtok: priceIn.value, output_per_mtok: priceOut.value }
+          : null;
+        let cacheVal = null;
+        if (cacheOn) {
+          const entries = readNum(cacheEntriesInput.value, t('models_cache_entries'), true);
+          if (entries.error) { failMsg(entries.error); return; }
+          const mib = readNum(cacheBytesInput.value, t('models_cache_size'), false);
+          if (mib.error) { failMsg(mib.error); return; }
+          const ttl = cacheTtlInput.value.trim() || '5m';
+          cacheVal = {
+            ttl,
+            max_entries: entries.value > 0 ? entries.value : 128,
+            max_bytes: mib.value > 0 ? Math.round(mib.value * 1048576) : 8388608,
+          };
         }
         const payload = {
           enabled: enabledVal,
@@ -376,6 +488,8 @@ export function render(root, state) {
           max_context: Math.max(0, Math.floor(Number(maxCtxInput.value) || 0)),
           max_tokens: Math.max(0, Math.floor(Number(maxTokInput.value) || 0)),
           priority: Math.trunc(Number(prioInput.value) || 0),
+          pricing: pricingVal,
+          cache: cacheVal,
           limit: {
             concurrency: Math.max(0, Math.floor(Number(concInput.value) || 0)),
             rpm: Math.max(0, Math.floor(Number(rpmInput.value) || 0)),
@@ -465,6 +579,12 @@ export function render(root, state) {
       }
       if (setting.priority) {
         capsRow.append(el('span', { class: 'chip solid', text: 'P' + setting.priority }));
+      }
+      if (setting.pricing && (setting.pricing.input_per_mtok > 0 || setting.pricing.output_per_mtok > 0)) {
+        capsRow.append(el('span', { class: 'chip info', text: '$', title: t('models_pricing_title') }));
+      }
+      if (setting.cache) {
+        capsRow.append(el('span', { class: 'chip solid', text: 'cache', title: t('models_cache_title') }));
       }
 
       const limitBar = el('div', { class: 'model-limit-bar' + (limited ? ' active' : '') },

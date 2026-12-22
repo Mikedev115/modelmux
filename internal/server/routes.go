@@ -63,6 +63,9 @@ func (s *Server) routeTable() []routeEntry {
 		{"POST /v1/messages", accessAuth, s.anthropicMessages},
 		{"POST /v1/embeddings", accessAuth, s.embeddings},
 		{"POST /v1/rerank", accessAuth, s.rerank},
+		{"POST /v1/rag/ingest", accessAuth, s.ragIngest},
+		{"POST /v1/rag/query", accessAuth, s.ragQuery},
+		{"POST /v1/vector_stores/{id}/search", accessAuth, s.vectorStoreSearch},
 		// Forwarded untranslated to the backend that serves the model: the
 		// hub resolves and admits, and relays what comes back.
 		{"POST /v1/responses", accessAuth, s.responses},
@@ -102,6 +105,9 @@ func (s *Server) routeTable() []routeEntry {
 		{"DELETE /hub/v1/routes/{model}", accessAdmin, s.routeDelete},
 		{"POST /hub/v1/selectors", accessAdmin, s.selectorSave},
 		{"DELETE /hub/v1/selectors/{name}", accessAdmin, s.selectorDelete},
+		{"GET /hub/v1/rag/stores", accessAdmin, s.ragStores},
+		{"GET /hub/v1/rag/stores/{id}", accessAdmin, s.ragStoreGet},
+		{"DELETE /hub/v1/rag/stores/{id}", accessAdmin, s.ragStoreDelete},
 		{"POST /hub/v1/maintenance/clear-logs", accessAdmin, s.maintenanceClearLogs},
 		{"POST /hub/v1/maintenance/clear-cache", accessAdmin, s.maintenanceClearCache},
 		// The maintenance switch: stop every model on this machine now, and

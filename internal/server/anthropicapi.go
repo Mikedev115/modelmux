@@ -64,11 +64,12 @@ type anthropicTool struct {
 }
 
 func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	w = withOverhead(w, started)
 	if cfg := s.configSnap(); cfg != nil && !cfg.AnthropicEnabled() {
 		writeAnthropicError(w, http.StatusForbidden, "permission_error", "Anthropic Messages API endpoint is disabled in gateway settings")
 		return
 	}
-	started := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -120,7 +121,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "this key has used its daily requests to remote backends")
 		case errors.Is(err, errPaused):
 			s.metrics.request(req.Model, http.StatusServiceUnavailable)
-			s.analytics.record(usageEvent{Key: keyNameFrom(r), Model: req.Model, Protocol: "anthropic", Status: http.StatusServiceUnavailable, MS: time.Since(started).Milliseconds()})
+			s.analytics.record(usageEvent{Key: keyNameFrom(r), Model: req.Model, Target: model, Protocol: "anthropic", Status: http.StatusServiceUnavailable, MS: time.Since(started).Milliseconds()})
 			w.Header().Set("Retry-After", "30")
 			writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error", "the hub is paused")
 		default:
@@ -137,6 +138,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	if req.Stream {
 		oaiPayload = ensureIncludeUsage(oaiPayload)
 	}
+	markOverhead(w, started)
 	resp, chosen, skipped, err := s.openChat(r, model, cands, oaiPayload)
 
 	keyName := keyNameFrom(r)
@@ -145,18 +147,27 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		servedBy = chosen.b.Name()
 	}
 	var usage tokenUsage
+	targetID := chosen.id
+	if targetID == "" {
+		targetID = model
+	}
 	audit := func(status int, rejected bool) {
 		usage.normalize()
+		if !rejected {
+			s.observeAnswered(chosen.id, status, started)
+		}
 		s.metrics.request(req.Model, status)
 		if usage.Total > 0 {
 			s.modelLimits.recordTokens(req.Model, usage.Total)
 			if chosen.id != "" && chosen.id != req.Model {
 				s.modelLimits.recordTokens(chosen.id, usage.Total)
 			}
+			s.recordKeyTokens(r, usage.Total)
 		}
 		s.analytics.record(usageEvent{
 			Key:      keyName,
 			Model:    req.Model,
+			Target:   targetID,
 			Backend:  servedBy,
 			Protocol: "anthropic",
 			Status:   status,
@@ -164,6 +175,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 			Input:    usage.Input,
 			Output:   usage.Output,
 			Total:    usage.Total,
+			CostUSD:  s.costFor(s.configSnap(), targetID, req.Model, usage.Input, usage.Output),
 			Rejected: rejected,
 		})
 		slog.Info("request",

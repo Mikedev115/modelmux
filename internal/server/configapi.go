@@ -10,9 +10,11 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/Mikedev115/modelmux/internal/backend"
 	"github.com/Mikedev115/modelmux/internal/config"
 	"github.com/Mikedev115/modelmux/internal/hub"
 )
@@ -39,6 +41,7 @@ type configView struct {
 	CORSOrigins     []string                       `json:"cors_origins"`
 	Gateway         config.GatewayConfig           `json:"gateway"`
 	Logging         config.LoggingConfig           `json:"logging"`
+	Rag             config.RagConfig               `json:"rag"`
 	TLSCert         string                         `json:"tls_cert"`
 	TLSKey          string                         `json:"tls_key"`
 	AllowPlaintext  bool                           `json:"allow_plaintext"`
@@ -137,6 +140,7 @@ func viewOf(path string, cfg *config.Config) configView {
 		CORSOrigins:     cors,
 		Gateway:         gw,
 		Logging:         lg,
+		Rag:             cfg.RagSettings(),
 		TLSCert:         cfg.TLSCert,
 		TLSKey:          cfg.TLSKey,
 		AllowPlaintext:  cfg.AllowPlaintext,
@@ -168,7 +172,8 @@ func viewOf(path string, cfg *config.Config) configView {
 				{ID: "ollama", Category: "local", Kind: "ollama", Brand: "ollama", Name: "local", Label: "Ollama", BaseURL: "http://127.0.0.1:11434", Remote: false},
 				{ID: "lmstudio", Category: "local", Kind: "openai", Brand: "lmstudio", Name: "lmstudio", Label: "LM Studio", BaseURL: "http://127.0.0.1:1234/v1", Remote: false},
 				{ID: "llamacpp", Category: "local", Kind: "llamacpp", Brand: "llamacpp", Name: "llamacpp", Label: "llama.cpp", BaseURL: "", Remote: false},
-				{ID: "vllm", Category: "local", Kind: "openai", Brand: "cloud", Name: "vllm", Label: "vLLM", BaseURL: "http://127.0.0.1:8000/v1", Remote: false},
+				{ID: "vllm", Category: "local", Kind: "openai", Brand: "vllm", Name: "vllm", Label: "vLLM", BaseURL: "http://127.0.0.1:8000/v1", Remote: false},
+				{ID: "sglang", Category: "local", Kind: "openai", Brand: "sglang", Name: "sglang", Label: "SGLang", BaseURL: "http://127.0.0.1:30000/v1", Remote: false},
 				{ID: "localai", Category: "local", Kind: "openai", Brand: "cloud", Name: "localai", Label: "LocalAI", BaseURL: "http://127.0.0.1:8080/v1", Remote: false},
 				{ID: "node", Category: "local", Kind: "node", Brand: "node", Name: "node", Label: "modelmux Node", BaseURL: "http://127.0.0.1:11435", KeyEnv: "NODE_TOKEN", Remote: true},
 			},
@@ -196,7 +201,9 @@ func (s *Server) SetConfig(path string, cfg *config.Config) {
 	s.cfg = cfg
 	s.cfgMu.Unlock()
 	s.analytics.attachFile(path)
+	s.reloadKeys(cfg)
 	s.applyLiveConfig(cfg)
+	s.setRagConfig(path, cfg)
 }
 
 // configGet answers the page with the entries it may edit.
@@ -227,7 +234,7 @@ func configDeleteError(w http.ResponseWriter, err error, notFound error, code st
 	case errors.Is(err, notFound):
 		writeError(w, http.StatusNotFound, "invalid_request_error", code, err.Error())
 	case err != nil:
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 	}
 }
 
@@ -293,7 +300,7 @@ func (s *Server) settingsSave(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 		return
 	}
 	writeRestartJSON(w)
@@ -345,7 +352,7 @@ func (s *Server) configImport(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "restart_required": true})
@@ -365,7 +372,13 @@ func (s *Server) authModeSave(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.AuthMode) == config.AuthModeNone && s.authRequired() {
+		// Saved, but this listener still reaches past the machine, so the key
+		// stays required until the next start.
+		writeRestartJSON(w)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -380,6 +393,9 @@ func (s *Server) keyGenerate(w http.ResponseWriter, r *http.Request) {
 		Scope         []string `json:"scope"`
 		RPM           int      `json:"rpm"`
 		DailyRequests int      `json:"daily_requests"`
+		TPM           int      `json:"tpm"`
+		DailyTokens   int      `json:"daily_tokens"`
+		MonthlyUSD    float64  `json:"monthly_usd"`
 	}
 	if err := readJSONBody(w, r, &body, "key"); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", err.Error())
@@ -406,13 +422,16 @@ func (s *Server) keyGenerate(w http.ResponseWriter, r *http.Request) {
 		Scope:         body.Scope,
 		RPM:           body.RPM,
 		DailyRequests: body.DailyRequests,
+		TPM:           body.TPM,
+		DailyTokens:   body.DailyTokens,
+		MonthlyUSD:    body.MonthlyUSD,
 	}
 	err := s.saveConfig(func(c *config.Config) error {
 		c.UpsertKey(record)
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{
@@ -441,7 +460,7 @@ func (s *Server) keyRevoke(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, config.ErrNoSuchKey):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "no_such_key", err.Error())
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 	}
 }
 
@@ -455,13 +474,15 @@ func (s *Server) modelSettingSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled     *bool              `json:"enabled,omitempty"`
-		Aliases     []string           `json:"aliases,omitempty"`
-		MaxContext  int                `json:"max_context,omitempty"`
-		Temperature *float64           `json:"temperature,omitempty"`
-		MaxTokens   int                `json:"max_tokens,omitempty"`
-		Priority    int                `json:"priority,omitempty"`
-		Limit       *config.ModelLimit `json:"limit,omitempty"`
+		Enabled     *bool                `json:"enabled,omitempty"`
+		Aliases     []string             `json:"aliases,omitempty"`
+		MaxContext  int                  `json:"max_context,omitempty"`
+		Temperature *float64             `json:"temperature,omitempty"`
+		MaxTokens   int                  `json:"max_tokens,omitempty"`
+		Priority    int                  `json:"priority,omitempty"`
+		Pricing     *config.ModelPricing `json:"pricing,omitempty"`
+		Cache       *config.ModelCache   `json:"cache,omitempty"`
+		Limit       *config.ModelLimit   `json:"limit,omitempty"`
 	}
 	if err := readJSONBody(w, r, &body, "model_setting"); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", err.Error())
@@ -475,6 +496,8 @@ func (s *Server) modelSettingSave(w http.ResponseWriter, r *http.Request) {
 			Temperature: body.Temperature,
 			MaxTokens:   body.MaxTokens,
 			Priority:    body.Priority,
+			Pricing:     body.Pricing,
+			Cache:       body.Cache,
 		}
 		if ms.Enabled != nil && *ms.Enabled {
 			// Normalize explicit true to nil so default-enabled stays compact.
@@ -535,6 +558,7 @@ func (s *Server) maintenanceClearCache(w http.ResponseWriter, r *http.Request) {
 	s.reported = map[string]bool{}
 	s.conflictMu.Unlock()
 	s.modelLimits.clear()
+	s.cache.clearAll()
 	if body.ClearAnalytics {
 		s.analytics.clear()
 	}
@@ -555,7 +579,7 @@ func (s *Server) keySave(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_config", err.Error())
+		writeSaveError(w, err)
 		return
 	}
 	writeRestartJSON(w)
@@ -633,6 +657,7 @@ func (s *Server) gatewaySave(w http.ResponseWriter, r *http.Request) {
 		CORSOrigins     *[]string             `json:"cors_origins,omitempty"`
 		Gateway         *config.GatewayConfig `json:"gateway,omitempty"`
 		Logging         *config.LoggingConfig `json:"logging,omitempty"`
+		Rag             *config.RagConfig     `json:"rag,omitempty"`
 	}
 	if err := readJSONBody(w, r, &body, "gateway"); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_json", err.Error())
@@ -666,6 +691,10 @@ func (s *Server) gatewaySave(w http.ResponseWriter, r *http.Request) {
 		if body.Logging != nil {
 			lg := *body.Logging
 			c.Logging = &lg
+		}
+		if body.Rag != nil {
+			ragCfg := *body.Rag
+			c.Rag = &ragCfg
 		}
 		return nil
 	})
@@ -810,31 +839,60 @@ func (s *Server) backendTest(w http.ResponseWriter, r *http.Request) {
 // builds backends, writes it, then swaps the live list. The new backends are
 // built before anything is written, so a change that cannot work is refused
 // while the hub still serves what it served a moment ago.
+//
+// A loaded model the change does not touch keeps its process and its requests.
+// The ones it does touch are stopped after the lock is released: every request
+// reads the configuration, and none should wait for another model to exit.
 func (s *Server) saveConfig(mutate func(*config.Config) error) error {
+	stop, err := s.swapConfig(mutate)
+	if err != nil {
+		return err
+	}
+	stop()
+	return nil
+}
+
+// swapConfig is saveConfig up to the moment the new configuration serves. It
+// returns what stops the processes the old one leaves behind.
+func (s *Server) swapConfig(mutate func(*config.Config) error) (stop func(), err error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	if s.cfg == nil || s.cfgPath == "" {
-		return errors.New("this hub was started without a configuration file, so there is nothing to write")
+		return nil, errors.New("this hub was started without a configuration file, so there is nothing to write")
 	}
 	next := cloneConfig(*s.cfg)
 	if err := mutate(&next); err != nil {
-		return err
+		return nil, err
 	}
 	if err := next.Normalize(); err != nil {
-		return err
+		return nil, err
+	}
+	if err := s.checkAdminLeft(s.cfg, &next); err != nil {
+		return nil, err
 	}
 	built, err := hub.Build(&next)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := config.Save(s.cfgPath, &next); err != nil {
 		for _, b := range built {
 			_ = b.Close()
 		}
-		return fmt.Errorf("write %s: %w", s.cfgPath, err)
+		return nil, fmt.Errorf("write %s: %w", s.cfgPath, err)
+	}
+	var retire []func()
+	for _, o := range s.backendList() {
+		i := slices.IndexFunc(built, func(n backend.Backend) bool { return n.Name() == o.Name() })
+		if i >= 0 {
+			if kept, stopChanged, ok := backend.Adopt(built[i], o); ok {
+				built[i] = kept
+				retire = append(retire, stopChanged)
+				continue
+			}
+		}
+		retire = append(retire, func() { _ = o.Close() })
 	}
 	s.mu.Lock()
-	old := s.backends
 	s.backends = built
 	s.routes = append([]config.Route(nil), next.Routes...)
 	s.mu.Unlock()
@@ -842,10 +900,12 @@ func (s *Server) saveConfig(mutate func(*config.Config) error) error {
 	s.cfg = &next
 	s.applyLiveConfig(&next)
 	s.reloadKeys(&next)
-	for _, b := range old {
-		_ = b.Close()
-	}
-	return nil
+	s.setRagConfig(s.cfgPath, &next)
+	return func() {
+		for _, f := range retire {
+			f()
+		}
+	}, nil
 }
 
 // readJSONBody decodes one admin write body under the 1 MiB configuration
@@ -882,6 +942,7 @@ func cloneConfig(c config.Config) config.Config {
 	out.OpenAI = append([]config.OpenAISpec(nil), c.OpenAI...)
 	for i := range out.OpenAI {
 		out.OpenAI[i].Models = append([]string(nil), c.OpenAI[i].Models...)
+		out.OpenAI[i].Capabilities = append([]string(nil), c.OpenAI[i].Capabilities...)
 	}
 	if len(c.CORSOrigins) > 0 {
 		out.CORSOrigins = append([]string(nil), c.CORSOrigins...)
@@ -909,6 +970,10 @@ func cloneConfig(c config.Config) config.Config {
 			lg.TrackUsage = &v
 		}
 		out.Logging = &lg
+	}
+	if c.Rag != nil {
+		ragCfg := *c.Rag
+		out.Rag = &ragCfg
 	}
 	out.LlamaCPP = append([]config.LlamaCPPSpec(nil), c.LlamaCPP...)
 	for i := range out.LlamaCPP {
@@ -951,6 +1016,14 @@ func cloneConfig(c config.Config) config.Config {
 			if v.Temperature != nil {
 				f := *v.Temperature
 				vCopy.Temperature = &f
+			}
+			if v.Pricing != nil {
+				p := *v.Pricing
+				vCopy.Pricing = &p
+			}
+			if v.Cache != nil {
+				cacheCfg := *v.Cache
+				vCopy.Cache = &cacheCfg
 			}
 			out.ModelSettings[k] = vCopy
 		}

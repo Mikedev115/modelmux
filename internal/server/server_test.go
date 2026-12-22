@@ -64,6 +64,7 @@ func do(t *testing.T, s *Server, method, path, token, body string) *httptest.Res
 		r = strings.NewReader(body)
 	}
 	req := httptest.NewRequest(method, path, r)
+	req.Host = hubHost
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

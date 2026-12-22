@@ -25,9 +25,10 @@ const (
 )
 
 // OpenAIEndpoint is a server that speaks the OpenAI API and is already
-// running: Magnitude, LM Studio, vLLM, or an OpenAI-compatible cloud endpoint.
-// The hub never starts, stops or unloads it; it reads GET {base}/models and
-// forwards chat and pass-through requests to the configured API root.
+// running: vLLM, SGLang, Magnitude, LM Studio, or an OpenAI-compatible cloud
+// endpoint. The hub never starts, stops or unloads it; it reads GET
+// {base}/models and forwards chat, embeddings, rerank and pass-through requests
+// to the configured API root.
 //
 // The model list is cached for a few seconds: resolution asks every backend
 // on every request, and a round trip per candidate would be paid by the
@@ -37,6 +38,7 @@ type OpenAIEndpoint struct {
 	base     string
 	token    string
 	declared []string
+	caps     []string
 
 	client *http.Client
 	ttl    time.Duration
@@ -54,6 +56,25 @@ func (o *OpenAIEndpoint) SetModels(models []string) {
 	o.declared = append([]string(nil), models...)
 	o.cached = nil
 	o.mu.Unlock()
+}
+
+// SetCapabilities replaces the chat-only default reported for every model here.
+// GET {base}/models never says what a model is for, so without the operator's
+// word an embedding server is offered as a chat model and no page lists it
+// under embeddings.
+func (o *OpenAIEndpoint) SetCapabilities(caps []string) {
+	o.mu.Lock()
+	o.caps = append([]string(nil), caps...)
+	o.cached = nil
+	o.mu.Unlock()
+}
+
+// capabilities is a fresh copy for one model entry. The caller holds o.mu.
+func (o *OpenAIEndpoint) capabilities() []string {
+	if len(o.caps) == 0 {
+		return []string{CapChat}
+	}
+	return append([]string(nil), o.caps...)
 }
 
 // NewOpenAIEndpoint builds the client for one OpenAI-compatible server.
@@ -126,6 +147,83 @@ func (o *OpenAIEndpoint) PostPath(ctx context.Context, id, path string, body []b
 	return resp, nil
 }
 
+// Embed carries an embeddings request to the server's own /embeddings. A
+// server whose model does not embed says so itself, and that answer is what the
+// client reads.
+func (o *OpenAIEndpoint) Embed(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return o.PostPath(ctx, id, "/v1/embeddings", body)
+}
+
+// Rerank carries a Jina-shaped request to the server's /rerank. vLLM answers in
+// the Jina shape already; SGLang answers a bare array of {index, score}, which
+// is rewritten here so a client of the hub reads one shape whichever engine is
+// behind it.
+func (o *OpenAIEndpoint) Rerank(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	resp, err := o.PostPath(ctx, id, "/v1/rerank", body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("openai %q: rerank: %w", o.name, err)
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("openai %q: rerank answer is over %d bytes", o.name, maxResponseBytes)
+	}
+	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '[' {
+		if data, err = jinaRerank(id, trimmed); err != nil {
+			return nil, fmt.Errorf("openai %q: %w", o.name, err)
+		}
+	}
+	// The length the server declared is not the length of a rewritten body.
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = int64(len(data))
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	return resp, nil
+}
+
+// jinaRerank rewrites SGLang's rerank array into the Jina answer. An entry with
+// no index or no score is refused: a zero in its place would rank a document
+// the server said nothing about.
+func jinaRerank(model string, raw []byte) ([]byte, error) {
+	var in []struct {
+		Index    *int            `json:"index"`
+		Score    *float64        `json:"score"`
+		Document json.RawMessage `json:"document"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, fmt.Errorf("rerank answer: %w", err)
+	}
+	type result struct {
+		Index    int     `json:"index"`
+		Score    float64 `json:"relevance_score"`
+		Document any     `json:"document,omitempty"`
+	}
+	out := struct {
+		Model   string   `json:"model"`
+		Results []result `json:"results"`
+	}{Model: model, Results: make([]result, 0, len(in))}
+	for i, r := range in {
+		if r.Index == nil || r.Score == nil {
+			return nil, fmt.Errorf("rerank answer: entry %d has no index or score", i)
+		}
+		res := result{Index: *r.Index, Score: *r.Score}
+		// Jina wraps a text document in an object; a multimodal one is a
+		// list of parts with no Jina form, so it goes on as it came.
+		var text *string
+		if len(r.Document) > 0 {
+			if json.Unmarshal(r.Document, &text) != nil {
+				res.Document = r.Document
+			} else if text != nil {
+				res.Document = map[string]string{"text": *text}
+			}
+		}
+		out.Results = append(out.Results, res)
+	}
+	return json.Marshal(out)
+}
+
 func (o *OpenAIEndpoint) Close() error { return nil }
 
 func (o *OpenAIEndpoint) authorize(req *http.Request) {
@@ -142,7 +240,7 @@ func (o *OpenAIEndpoint) list(ctx context.Context) ([]ModelInfo, error) {
 			out = append(out, ModelInfo{
 				ID:           id,
 				Backend:      o.name,
-				Capabilities: []string{CapChat},
+				Capabilities: o.capabilities(),
 			})
 		}
 		o.mu.Unlock()
@@ -160,6 +258,9 @@ func (o *OpenAIEndpoint) list(ctx context.Context) ([]ModelInfo, error) {
 		return nil, err
 	}
 	o.mu.Lock()
+	for i := range list {
+		list[i].Capabilities = o.capabilities()
+	}
 	o.cached, o.fetched = list, time.Now()
 	out := append([]ModelInfo(nil), list...)
 	o.mu.Unlock()
@@ -184,6 +285,8 @@ func (o *OpenAIEndpoint) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 		Data []struct {
 			ID            string `json:"id"`
 			ContextLength int    `json:"context_length"`
+			// vLLM and SGLang name the same fact max_model_len.
+			MaxModelLen int `json:"max_model_len"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOpenAIFacts)).Decode(&out); err != nil {
@@ -199,11 +302,14 @@ func (o *OpenAIEndpoint) fetchModels(ctx context.Context) ([]ModelInfo, error) {
 			skipped++
 			continue
 		}
+		length := m.ContextLength
+		if length <= 0 {
+			length = m.MaxModelLen
+		}
 		list = append(list, ModelInfo{
 			ID:            m.ID,
 			Backend:       o.name,
-			ContextLength: clamp(m.ContextLength, 0, maxOpenAIContext),
-			Capabilities:  []string{CapChat},
+			ContextLength: clamp(length, 0, maxOpenAIContext),
 		})
 	}
 	if skipped > 0 {

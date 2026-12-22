@@ -84,6 +84,9 @@ node คือเครื่องอื่น และคำตอบขอ�
 - `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy` ที่ปิด camera, microphone และ geolocation, `X-Robots-Tag: noindex`
 - แอสเซ็ตที่ฝังในไบนารีถูกเสิร์ฟด้วย `Cache-Control: no-store`: ไบนารีที่อัปเกรดแล้วต้องไม่รันสคริปต์ของเวอร์ชันก่อน
 - การเปลี่ยน config จากหน้าต้องใช้ `admin` บน hub ที่ไม่มีคีย์ การเขียนทำได้เฉพาะจากที่อยู่ loopback; เมื่อมีคีย์ ทำได้เฉพาะคีย์ที่ scope ระบุ `admin` บอดี้ถูกจำกัดที่ 1 MiB และผ่านการตรวจเดียวกันกับการเริ่ม, backend ใหม่ถูกสร้างก่อนไฟล์จะถูกแทนที่ — การเปลี่ยนแปลงที่ทำงานไม่ได้จะทำให้ hub ยังให้บริการสิ่งที่มันให้บริการอยู่
+- hub ที่ไม่ใช้คีย์จะปฏิเสธเว็บอื่น เพราะ loopback คือสิทธิ์เดียวที่มี และเบราว์เซอร์ให้สิทธิ์นั้นกับทุกหน้าที่เปิด request ที่ `Host` ไม่ใช่ชื่อของเครื่องนี้ (`untrusted_host`, DNS rebinding) หรือ `Origin` เป็นเว็บอื่น (`cross_site`) จะได้ 403 ระบุ origin ใน `cors_origins` เพื่ออนุญาต; `*` เปิดเฉพาะเส้นทางโมเดล ไม่เปิดเส้นทาง admin
+- `auth_mode: "none"` มีผลเฉพาะเมื่อ listener เป็น loopback `-addr` ที่เป็นที่อยู่อื่นถูกปฏิเสธตอนเริ่ม และการปิด auth จากหน้าเว็บไม่เปิด listener ที่เข้าถึงเครือข่ายอยู่แล้ว
+- การเขียนที่จะทำให้ hub บังคับใช้คีย์โดยไม่เหลือคีย์ `admin` จะถูกปฏิเสธ (`no_admin_key`)
 
 ### request และข้อมูลเข้า
 

@@ -25,8 +25,14 @@ neither has been called with a real key from here.
   The answer carries `X-Modelmux-Backend`, the backend that answered.
 - `POST /v1/embeddings` and `POST /v1/rerank` — served by the one backend that
   offers them: Ollama answers embeddings, llama.cpp answers both, another node
-  answers whatever it serves. A backend that cannot is refused with `501`
+  or an OpenAI-compatible server (vLLM, SGLang) answers whatever it serves. A backend that cannot is refused with `501`
   instead of a translated guess.
+- **Local knowledge (RAG)** — `POST /v1/rag/ingest`, `POST /v1/rag/query` and
+  `POST /v1/vector_stores/{id}/search` index and search text stored under
+  `rag.dir` beside `hub.json`: chunks and vectors stay on this machine, with no
+  external service or database. Text files and pasted text only — PDFs and
+  images are not parsed. The **Knowledge** page in the hub UI (admin) adds,
+  lists, searches, asks questions with citations and deletes stores.
 - **Ollama's own API** — `/api/version`, `/api/tags`, `/api/ps`, `/api/show`,
   `/api/chat` and `/api/generate` answer from the same hub, so
   `OLLAMA_HOST=http://<machine>:11435 ollama list` and `ollama run` work
@@ -48,9 +54,27 @@ neither has been called with a real key from here.
   client reaches `model:qwen*` and nothing else on a backend it may use; the
   listing hides what the key would be refused.
 - **Selectors** — `selectors` names a virtual model id that resolves to one of
-  several configured models: `pin` always the first target, `warm` the first
-  one already loaded, so a client asks for "fast" and the hub picks what is
-  free today.
+  several configured models: `pin` always picks the first target, `warm` the
+  first one already loaded, `least_busy` the target with the fewest requests in
+  flight, `latency` the lowest recent latency, and `round_robin` rotates through
+  the targets in order. The last three honour `model_settings.<id>.priority`
+  (higher first), so a client asks for "fast" and the hub picks what is
+  available today.
+- **Pricing, cost and budgets** — `model_settings.<id>.pricing` declares USD
+  per million input/output tokens; `GET /hub/v1/analytics` reports `cost_usd`,
+  `cache_hits` and per-model, per-key and per-series costs. Keys can cap
+  requests (`rpm`, `daily_requests`), tokens (`tpm`, `daily_tokens`) and
+  monthly spend (`monthly_usd`); a refusal is `429` with a code such as
+  `key_tpm_limit` or `key_monthly_budget` and a `Retry-After`.
+- **Response cache** — `model_settings.<id>.cache` enables an exact-match
+  cache (`ttl`, `max_entries`, `max_bytes`) for non-stream chat at effective
+  temperature 0, embeddings and rerank. Eligible answers carry
+  `X-Modelmux-Cache: hit|miss`; a hit costs nothing but still counts tokens.
+- **Gateway overhead header** — `/v1/chat/completions`, `/v1/messages`,
+  `/v1/embeddings`, `/v1/rerank`, `/v1/responses` and `/v1/rag/query` carry
+  `X-Modelmux-Overhead-Ms`, the milliseconds spent before handing the request
+  to the backend. Definition and benchmark method:
+  [`docs/benchmarks.md`](docs/benchmarks.md).
 - **Cloud as a backup** — Anthropic and Google adapters translate to and from
   the OpenAI shape. Their keys live in this machine's environment only.
 - **Waiting instead of refusing** — when `budget_mb` is held by models that are
@@ -83,7 +107,16 @@ neither has been called with a real key from here.
   agent that has to write one without guessing.
 
 Not here: it downloads no model (`ollama pull`, `-hf`, `lms get` already do),
-it implements no inference, it has no RAG, and it has no auto-discovery.
+it implements no inference, and it has no auto-discovery. Its RAG is local and
+text-only (text is chunked, embedded and stored under `rag.dir`; there is no
+PDF or image ingestion).
+
+## Install
+
+Release downloads include `modelmux-setup.exe` (Windows, per-user, no
+elevation), `modelmux_<version>_amd64.deb` (Debian/Ubuntu) and
+`modelmux-linux-amd64-portable.tar.gz` — details, silent switches and the
+build commands are in [`docs/install.md`](docs/install.md).
 
 ## Quickstart (Windows, Ollama already installed)
 
@@ -121,6 +154,7 @@ usage, 3 invalid configuration, 4 auth refused).
 | `modelmux init` | write a starter `hub.json` |
 | `modelmux validate` | check the file |
 | `modelmux doctor` | build every backend, probe it, list missing GGUFs |
+| `modelmux path add\|remove` | put this folder on or off the user PATH on Windows (the installer calls it) |
 | `modelmux backends list\|add\|rm\|test` | one entry at a time, a running hub applies it live |
 | `modelmux keys list\|add\|rm` | the credentials clients present |
 | `modelmux routes list\|add\|rm` | which candidates serve a model name |
@@ -148,9 +182,12 @@ configuration; it is never written anywhere. The full reference is
 | `nodes[]` | `name`, `base_url`, `key_env`, `prefix`. Another modelmux; always counts as remote |
 | `anthropic[]` | `name`, `key_env`, `base_url`, `prefix`, `version`, `max_tokens`, `models[]` |
 | `google[]` | `name`, `key_env`, `base_url`, `prefix`, `max_tokens`, `models[]` |
-| `openai[]` | `name`, `base_url` (API root incl. version, e.g. `http://127.0.0.1:10100/inference/v1`), `key_env`, `prefix`, `remote`. An OpenAI-compatible server (Magnitude, LM Studio, vLLM); the hub never starts it; models are read from `GET {base_url}/models` |
-| `routes[]` | `model` the client asks for, `chain[]` of candidate ids, `on[]` of triggers |
-| `keys[]` | `name`, `token_env`, `scope[]` (`local`, `remote`, `admin`, or a backend name), `rpm`, `daily_requests` |
+| `openai[]` | `name`, `base_url` (API root incl. version, e.g. `http://127.0.0.1:10100/inference/v1`), `key_env`, `prefix`, `remote`, `models[]`, `capabilities[]`. An OpenAI-compatible server (vLLM, SGLang, Magnitude, LM Studio); the hub never starts it; models are read from `GET {base_url}/models` |
+| `routes[]` | `model` the client asks for, `chain[]` of candidate ids, `on[]` of triggers (`start_failed`, `http_error`, `empty_response`) |
+| `keys[]` | `name`, `token_env`, `scope[]` (`local`, `remote`, `admin`, or a backend name), `rpm`, `daily_requests`, `tpm`, `daily_tokens`, `monthly_usd` |
+| `model_settings[]` | live per-model overrides: `enabled`, `aliases`, `max_context`, `temperature`, `max_tokens`, `priority`, `pricing` (`input_per_mtok`, `output_per_mtok`), `cache` (`ttl`, `max_entries`, `max_bytes`) |
+| `selectors.<name>` | virtual model id: `strategy` (`pin`, `warm`, `least_busy`, `latency`, `round_robin`) and `targets[]` |
+| `rag` | `dir` (default `rag` beside `hub.json`), `default_embedding_model`, `chunk_chars` (default 2000), `chunk_overlap_chars` (default 200), `max_file_bytes` (default 10 MiB) |
 
 A `prefix` (`"desk:"`) namespaces a backend's ids: the client sees
 `desk:qwen3-4b`, the backend is asked for `qwen3-4b`. Two machines serving the
@@ -177,8 +214,9 @@ same GGUF then stay apart.
 
 `on` is **empty by default, and empty means never**: a request leaves this
 machine only along a route that says so. The triggers are `start_failed` (the
-backend could not start or refused the connection) and `http_error` (the
-backend answered with a non-200 before sending anything). Either way the hub
+backend could not start or refused the connection), `http_error` (the backend
+answered with a non-200 before sending anything) and `empty_response` (the
+answer carried no usable content). Either way the hub
 moves on **only before the first byte**; once a backend starts answering, the
 choice is final, because two models' tokens in one stream are not the answer
 that was asked for.
@@ -213,6 +251,9 @@ what a client gets.
   shows only its `token_env` name and never a token. Non-admin keys see a
   read-only summary. Backends still apply live; these four answer
   `restart_required` and take effect when modelmux restarts.
+- **Knowledge** — admin view of the local vector stores: add a text file or
+  pasted text, see files and chunk counts, search, ask a chat model with
+  citations, and delete a store.
 - **Try** — pick a chat model, send a question, and read the answer with the
   backend that produced it and how long it took (`stream: false`, so a cold
   model shows "waiting for the first token" until it answers). The list leaves
@@ -308,8 +349,8 @@ the two routes it already calls.
 - The budget covers llama.cpp models on the machine that runs them. Ollama
   manages its own memory.
 - Five OpenAI routes only: `/v1/models`, `/v1/chat/completions`,
-  `/v1/embeddings`, `/v1/rerank` and `/v1/responses` (forwarded untranslated).
-  There is no `/v1/completions`; an embedding model such as `bge-m3` is called
+  `/v1/embeddings`, `/v1/rerank` and `/v1/responses` (forwarded untranslated),
+  beside the local RAG routes above. There is no `/v1/completions`; an embedding model such as `bge-m3` is called
   through `/v1/embeddings` when its backend serves embeddings (Ollama does), and
   a backend that does not is a `501`, never a translation.
 - The Ollama shape covers reads and chat only. `/api/embed`, `/api/pull`,

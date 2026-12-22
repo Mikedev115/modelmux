@@ -27,7 +27,7 @@ const SPEC_FIELDS = {
   node: ['name', 'base_url', 'key_env', 'prefix'],
   anthropic: ['name', 'base_url', 'key_env', 'prefix', 'version', 'max_tokens', 'models'],
   google: ['name', 'base_url', 'key_env', 'prefix', 'max_tokens', 'models'],
-  openai: ['name', 'base_url', 'key_env', 'prefix', 'remote', 'models'],
+  openai: ['name', 'base_url', 'key_env', 'prefix', 'remote', 'models', 'capabilities'],
 };
 
 const SHELVES = [
@@ -65,6 +65,7 @@ const modal = {
   start_timeout: '',
   budget_mb: '',
   concurrency_limit: '',
+  capabilities: '',
   models: [],
   rows: [],
   addingModel: false,
@@ -337,6 +338,7 @@ function resetForm(kind) {
   modal.start_timeout = '';
   modal.budget_mb = '';
   modal.concurrency_limit = '';
+  modal.capabilities = '';
   modal.models = [];
   modal.rows = [];
   modal.addingModel = false;
@@ -419,6 +421,7 @@ function openEdit(kind, spec) {
   modal.start_timeout = spec.start_timeout || '';
   modal.budget_mb = numberText(spec.budget_mb);
   modal.concurrency_limit = numberText(spec.concurrency_limit);
+  modal.capabilities = (spec.capabilities || []).join('\n');
   if (kind === 'llamacpp') {
     modal.rows = (spec.models || []).map((m) => ({
       orig: cloneJSON(m),
@@ -481,6 +484,9 @@ function specFor(kind, forceEmptyModels) {
     spec.remote = modal.remote === true;
     if (!forceEmptyModels && modal.models.length) spec.models = [...modal.models];
     else delete spec.models;
+    const capabilities = listOf(modal.capabilities);
+    if (capabilities.length) spec.capabilities = capabilities;
+    else delete spec.capabilities;
     return { spec };
   }
   if (kind === 'anthropic' || kind === 'google') {
@@ -1043,6 +1049,8 @@ function renderEndpointForm(dlg, repaint) {
         placeholder: t('b_concurrency_ph'),
         'data-field': 'concurrency_limit',
       })));
+    } else {
+      opts.append(field(t('b_capabilities'), textArea(modal.capabilities, (v) => { modal.capabilities = v; }, { rows: '2', placeholder: 'chat', 'data-field': 'capabilities' })));
     }
     dynamicArea.append(opts);
   }
@@ -1475,7 +1483,7 @@ function cardActions(kind, spec, name) {
   return el('div', { class: 'card-actions' }, editBtn, testBtn, delBtn, status);
 }
 
-// ---- Default 3 Local Providers matcher -----------------------------------
+// ---- Default local providers matcher -----------------------------------
 
 function findLocalEntry(entries, slot) {
   if (slot === 'ollama') {
@@ -1486,6 +1494,11 @@ function findLocalEntry(entries, slot) {
       String(e.spec.name || '').toLowerCase().includes('lmstudio')
       || String(e.spec.base_url || '').includes(':1234')
     )) || null;
+  }
+  if (slot === 'vllm' || slot === 'sglang') {
+    // By name only: other servers use port 8000 too often to claim it.
+    return entries.find((e) => e.kind === 'openai' && !e.spec.remote
+      && inferBrand(e.spec.name, 'openai', false) === slot) || null;
   }
   if (slot === 'llamacpp') {
     return entries.find((e) => e.kind === 'llamacpp') || null;
@@ -1556,7 +1569,8 @@ export function render(root, pageState) {
   const liveBackends = d.backends || [];
   const liveByName = new Map(liveBackends.map((b) => [b.name, b]));
 
-  // ---- Section 1: Default 3 Local Providers (Ollama, LM Studio, llama.cpp)
+  // ---- Section 1: Local providers (Ollama, LM Studio, llama.cpp, vLLM, SGLang)
+  const presetURL = (id) => (presetsList().find((p) => p.id === id) || {}).base_url;
   const localSlots = [
     {
       slot: 'ollama',
@@ -1581,6 +1595,22 @@ export function render(root, pageState) {
       desc: t('b_local_llamacpp_desc'),
       defaultURL: defaults().llamacpp_binary || 'llama-server',
       presetId: 'llamacpp',
+    },
+    {
+      slot: 'vllm',
+      brand: 'vllm',
+      title: 'vLLM',
+      desc: t('b_local_vllm_desc'),
+      defaultURL: presetURL('vllm') || '127.0.0.1:8000/v1',
+      presetId: 'vllm',
+    },
+    {
+      slot: 'sglang',
+      brand: 'sglang',
+      title: 'SGLang',
+      desc: t('b_local_sglang_desc'),
+      defaultURL: presetURL('sglang') || '127.0.0.1:30000/v1',
+      presetId: 'sglang',
     },
   ];
 

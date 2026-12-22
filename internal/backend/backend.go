@@ -72,8 +72,8 @@ type Embedder interface {
 
 // Ranker serves /v1/rerank in the shape llama.cpp answers: a Jina request
 // (model, query, documents, top_n) and a Jina answer (results of index and
-// relevance_score). TEI's bare array is not accepted because two shapes on one
-// route make every client guess.
+// relevance_score). A server with another answer, such as SGLang's bare array,
+// is translated in its adapter: two shapes on one route make every client guess.
 type Ranker interface {
 	Rerank(ctx context.Context, id string, body []byte) (*http.Response, error)
 }

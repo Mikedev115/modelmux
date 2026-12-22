@@ -128,6 +128,10 @@
   --brand-llamacpp-bg: rgba(249, 115, 22, 0.16);
   --brand-lmstudio: #a855f7;
   --brand-lmstudio-bg: rgba(168, 85, 247, 0.16);
+  --brand-vllm: #30a2ff;
+  --brand-vllm-bg: rgba(48, 162, 255, 0.16);
+  --brand-sglang: #d55816;
+  --brand-sglang-bg: rgba(213, 88, 22, 0.16);
   --brand-xai: #f4f4f6;
   --brand-xai-bg: rgba(255, 255, 255, 0.1);
   --brand-deepseek: #4d6bfe;

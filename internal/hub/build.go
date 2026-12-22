@@ -87,6 +87,9 @@ func Build(cfg *config.Config) ([]backend.Backend, error) {
 		if len(o.Models) > 0 {
 			ep.SetModels(o.Models)
 		}
+		if len(o.Capabilities) > 0 {
+			ep.SetCapabilities(o.Capabilities)
+		}
 		b := backend.Prefix(ep, o.Prefix)
 		if o.Remote {
 			b = backend.Remote(b)

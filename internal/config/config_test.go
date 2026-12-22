@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -586,7 +588,8 @@ func TestSelectorsRefused(t *testing.T) {
 		{"alias collision", `{"llama":{"strategy":"pin","targets":["qwen3-4b"]}}`, "also an alias"},
 		{"bad name", `{"bad name":{"strategy":"pin","targets":["qwen3-4b"]}}`, "is not a model id"},
 		{"no strategy", `{"fast":{"targets":["qwen3-4b"]}}`, "strategy is empty"},
-		{"unknown strategy", `{"fast":{"strategy":"random","targets":["qwen3-4b"]}}`, "pin or warm"},
+		{"unknown strategy", `{"fast":{"strategy":"random","targets":["qwen3-4b"]}}`, "must be pin, warm, least_busy, latency, or round_robin"},
+		{"unknown strategy variant", `{"fast":{"strategy":"roundrobin","targets":["qwen3-4b"]}}`, "must be pin, warm, least_busy, latency, or round_robin"},
 		{"no targets", `{"fast":{"strategy":"pin"}}`, "targets is empty"},
 		{"unknown target", `{"fast":{"strategy":"pin","targets":["nope"]}}`, "not a model id or alias"},
 		{"bad target", `{"fast":{"strategy":"pin","targets":["a b"]}}`, "is not a model id"},
@@ -604,6 +607,21 @@ func TestSelectorsRefused(t *testing.T) {
 
 // Metadata is bounded where it is read, and the answer names the model whose
 // entry is wrong.
+// The three routing strategies the config accepts beyond pin and warm are
+// validated here; routing itself lives elsewhere.
+func TestSelectorNewStrategiesAccepted(t *testing.T) {
+	for _, strategy := range []string{SelectorLeastBusy, SelectorLatency, SelectorRoundRobin} {
+		body := `{` + selectorModels + `,"selectors":{"fast":{"strategy":"` + strategy + `","targets":["qwen3-4b"]}}}`
+		c, err := Load(write(t, body))
+		if err != nil {
+			t.Fatalf("%s: %v", strategy, err)
+		}
+		if got := c.Selectors["fast"].Strategy; got != strategy {
+			t.Fatalf("strategy = %q, want %q", got, strategy)
+		}
+	}
+}
+
 func TestLlamaModelMetadataBounds(t *testing.T) {
 	const head = `{"llamacpp":[{"name":"gpu","binary":"b","models":[{"id":"m1","path":"a.gguf","port":18101,"metadata":{`
 	load := func(meta string) (*Config, error) {
@@ -1006,5 +1024,345 @@ func TestNormalizeAPIFormatAndModelLimits(t *testing.T) {
 				t.Fatalf("Load err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRagDefaultsAbsent(t *testing.T) {
+	c, err := Load(write(t, `{"ollama":[{"name":"local"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rag != nil {
+		t.Fatalf("rag = %+v, want nil when the section is absent", c.Rag)
+	}
+	want := RagConfig{Dir: "rag", ChunkChars: 2000, ChunkOverlapChars: 200, MaxFileBytes: 10485760}
+	if got := c.RagSettings(); got != want {
+		t.Fatalf("RagSettings = %+v, want %+v", got, want)
+	}
+	if got := (*Config)(nil).RagSettings(); got != want {
+		t.Fatalf("nil Config RagSettings = %+v, want %+v", got, want)
+	}
+}
+
+func TestRagDefaultsFilled(t *testing.T) {
+	c, err := Load(write(t, `{"ollama":[{"name":"local"}],"rag":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := RagConfig{Dir: "rag", ChunkChars: 2000, ChunkOverlapChars: 200, MaxFileBytes: 10485760}
+	if c.Rag == nil || *c.Rag != want {
+		t.Fatalf("rag = %+v, want %+v", c.Rag, want)
+	}
+	if got := c.RagSettings(); got != want {
+		t.Fatalf("RagSettings = %+v, want %+v", got, want)
+	}
+}
+
+func TestRagSettingsIsACopy(t *testing.T) {
+	c, err := Load(write(t, `{"ollama":[{"name":"local"}],"rag":{"dir":"docs","chunk_chars":500,"chunk_overlap_chars":50}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := c.RagSettings()
+	got.Dir = "elsewhere"
+	got.ChunkChars = 1
+	if c.Rag.Dir != "docs" || c.Rag.ChunkChars != 500 {
+		t.Fatalf("RagSettings aliases the config: rag = %+v", c.Rag)
+	}
+}
+
+func TestRagValidBounds(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want RagConfig
+	}{
+		{
+			"lower chunk bound",
+			`{"chunk_chars":128,"chunk_overlap_chars":16}`,
+			RagConfig{Dir: "rag", ChunkChars: 128, ChunkOverlapChars: 16, MaxFileBytes: 10485760},
+		},
+		{
+			"upper chunk and file bounds",
+			`{"dir":"docs","default_embedding_model":"nomic-embed-text","chunk_chars":32000,"chunk_overlap_chars":200,"max_file_bytes":67108864}`,
+			RagConfig{Dir: "docs", DefaultEmbeddingModel: "nomic-embed-text", ChunkChars: 32000, ChunkOverlapChars: 200, MaxFileBytes: 67108864},
+		},
+		{
+			"lower file bound",
+			`{"max_file_bytes":1024}`,
+			RagConfig{Dir: "rag", ChunkChars: 2000, ChunkOverlapChars: 200, MaxFileBytes: 1024},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(write(t, `{"ollama":[{"name":"local"}],"rag":`+tc.body+`}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.RagSettings(); got != tc.want {
+				t.Fatalf("RagSettings = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRagRefusals(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"chunk_chars too small", `{"chunk_chars":127,"chunk_overlap_chars":10}`, "rag.chunk_chars must be between 128 and 32000"},
+		{"chunk_chars too large", `{"chunk_chars":32001}`, "rag.chunk_chars must be between 128 and 32000"},
+		{"negative overlap", `{"chunk_overlap_chars":-1}`, "rag.chunk_overlap_chars must not be negative"},
+		{"overlap not below chunk_chars", `{"chunk_chars":500,"chunk_overlap_chars":500}`, "rag.chunk_overlap_chars must be less than chunk_chars"},
+		{"max_file_bytes too small", `{"max_file_bytes":1023}`, "rag.max_file_bytes must be between 1024 and 67108864"},
+		{"max_file_bytes too large", `{"max_file_bytes":67108865}`, "rag.max_file_bytes must be between 1024 and 67108864"},
+		{"bad embedding model", `{"default_embedding_model":"bad model"}`, "rag.default_embedding_model"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, `{"ollama":[{"name":"local"}],"rag":`+tc.body+`}`))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelPricingBounds(t *testing.T) {
+	load := func(settings string) (*Config, error) {
+		return Load(write(t, `{"ollama":[{"name":"local"}],"model_settings":`+settings+`}`))
+	}
+	c, err := load(`{"m":{"pricing":{"input_per_mtok":0.5,"output_per_mtok":2}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.ModelSettingFor("m").Pricing
+	if p == nil || p.InputPerMtok != 0.5 || p.OutputPerMtok != 2 {
+		t.Fatalf("pricing = %+v, want 0.5 and 2", p)
+	}
+
+	c, err = load(`{"m":{"pricing":{"input_per_mtok":1000000,"output_per_mtok":0}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.ModelSettingFor("m").Pricing; p == nil || p.InputPerMtok != 1000000 {
+		t.Fatalf("pricing at the upper bound = %+v, want it kept", p)
+	}
+
+	c, err = load(`{"m":{"pricing":{"input_per_mtok":0,"output_per_mtok":0}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.ModelSettingFor("m").Pricing; p != nil {
+		t.Fatalf("all-zero pricing = %+v, want nil", p)
+	}
+
+	for _, tc := range []struct{ name, pricing, want string }{
+		{"negative input", `{"input_per_mtok":-0.01}`, `model_settings "m": pricing.input_per_mtok must be between 0 and 1000000`},
+		{"input too large", `{"input_per_mtok":1000000.01}`, `model_settings "m": pricing.input_per_mtok must be between 0 and 1000000`},
+		{"negative output", `{"output_per_mtok":-1}`, `model_settings "m": pricing.output_per_mtok must be between 0 and 1000000`},
+		{"output too large", `{"output_per_mtok":1000001}`, `model_settings "m": pricing.output_per_mtok must be between 0 and 1000000`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(`{"m":{"pricing":` + tc.pricing + `}}`)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelCacheDefaultsAndBounds(t *testing.T) {
+	load := func(settings string) (*Config, error) {
+		return Load(write(t, `{"ollama":[{"name":"local"}],"model_settings":`+settings+`}`))
+	}
+	c, err := load(`{"m":{"cache":{}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := c.ModelSettingFor("m").Cache
+	if got == nil || got.TTL != "5m" || got.MaxEntries != 128 || got.MaxBytes != 8388608 {
+		t.Fatalf("cache defaults = %+v, want 5m, 128, 8388608", got)
+	}
+
+	c, err = load(`{"m":{"cache":{"ttl":"1s","max_entries":1,"max_bytes":1024}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ModelSettingFor("m").Cache; got == nil || got.TTL != "1s" || got.MaxEntries != 1 || got.MaxBytes != 1024 {
+		t.Fatalf("cache lower bounds = %+v", got)
+	}
+	c, err = load(`{"m":{"cache":{"ttl":"24h","max_entries":10000,"max_bytes":1073741824}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ModelSettingFor("m").Cache; got == nil || got.TTL != "24h" || got.MaxEntries != 10000 || got.MaxBytes != 1073741824 {
+		t.Fatalf("cache upper bounds = %+v", got)
+	}
+
+	for _, tc := range []struct{ name, cache, want string }{
+		{"ttl below 1s", `{"ttl":"999ms"}`, `model_settings "m": cache.ttl must be between 1s and 24h`},
+		{"ttl above 24h", `{"ttl":"25h"}`, `model_settings "m": cache.ttl must be between 1s and 24h`},
+		{"ttl unparseable", `{"ttl":"soon"}`, `model_settings "m": cache.ttl`},
+		{"ttl negative", `{"ttl":"-1m"}`, `model_settings "m": cache.ttl: must not be negative`},
+		{"negative max_entries", `{"max_entries":-1}`, `model_settings "m": cache.max_entries must be between 1 and 10000`},
+		{"max_entries too large", `{"max_entries":10001}`, `model_settings "m": cache.max_entries must be between 1 and 10000`},
+		{"max_bytes too small", `{"max_bytes":1023}`, `model_settings "m": cache.max_bytes must be between 1024 and 1073741824`},
+		{"max_bytes too large", `{"max_bytes":1073741825}`, `model_settings "m": cache.max_bytes must be between 1024 and 1073741824`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(`{"m":{"cache":` + tc.cache + `}}`)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelSettingIsEmptyWithPricingAndCache(t *testing.T) {
+	if !(ModelSetting{}).IsEmpty() {
+		t.Fatal("zero ModelSetting should be empty")
+	}
+	for _, ms := range []ModelSetting{
+		{Pricing: &ModelPricing{}},
+		{Pricing: &ModelPricing{InputPerMtok: 1}},
+		{Cache: &ModelCache{}},
+		{Cache: &ModelCache{TTL: "1m"}},
+	} {
+		if ms.IsEmpty() {
+			t.Errorf("ModelSetting %+v reported empty; pricing/cache presence is a setting", ms)
+		}
+	}
+}
+
+func TestModelSettingPricingAndCacheJSONRoundTrip(t *testing.T) {
+	ms := ModelSetting{
+		Pricing: &ModelPricing{InputPerMtok: 0.25, OutputPerMtok: 1.5},
+		Cache:   &ModelCache{TTL: "2m", MaxEntries: 64, MaxBytes: 4096},
+	}
+	data, err := json.Marshal(ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got ModelSetting
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Pricing == nil || *got.Pricing != *ms.Pricing {
+		t.Fatalf("pricing round trip = %+v, want %+v", got.Pricing, ms.Pricing)
+	}
+	if got.Cache == nil || *got.Cache != *ms.Cache {
+		t.Fatalf("cache round trip = %+v, want %+v", got.Cache, ms.Cache)
+	}
+}
+
+func TestKeyBudgetFieldsRoundTrip(t *testing.T) {
+	k := KeySpec{Name: "laptop", TokenEnv: "LAPTOP", Scope: []string{"local"}, TPM: 120000, DailyTokens: 2500000, MonthlyUSD: 12.5}
+	data, err := json.Marshal(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got KeySpec
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TPM != k.TPM || got.DailyTokens != k.DailyTokens || got.MonthlyUSD != k.MonthlyUSD {
+		t.Fatalf("budgets round trip = tpm %d daily %d usd %v, want %d, %d, %v", got.TPM, got.DailyTokens, got.MonthlyUSD, k.TPM, k.DailyTokens, k.MonthlyUSD)
+	}
+
+	raw, err := json.Marshal(KeySpec{Name: "plain", TokenEnv: "PLAIN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"tpm"`, `"daily_tokens"`, `"monthly_usd"`} {
+		if strings.Contains(string(raw), field) {
+			t.Errorf("zero budget wrote %s into %s", field, raw)
+		}
+	}
+
+	c, err := Load(write(t, `{"ollama":[{"name":"local"}],"keys":[{"name":"laptop","token_env":"LAPTOP","scope":["local"],"tpm":1000,"daily_tokens":5000,"monthly_usd":12.5}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key := c.Keys[0]; key.TPM != 1000 || key.DailyTokens != 5000 || key.MonthlyUSD != 12.5 {
+		t.Fatalf("loaded key budgets = tpm %d daily %d usd %v", key.TPM, key.DailyTokens, key.MonthlyUSD)
+	}
+}
+
+func TestKeyBudgetFieldsRefused(t *testing.T) {
+	const prefix = `{"ollama":[{"name":"local"}],"keys":[{"name":"laptop","token_env":"LAPTOP","scope":["local"],`
+	for _, tc := range []struct{ name, fields, want string }{
+		{"negative tpm", `"tpm":-1`, `key "laptop": tpm must not be negative`},
+		{"negative daily_tokens", `"daily_tokens":-1`, `key "laptop": daily_tokens must not be negative`},
+		{"negative monthly_usd", `"monthly_usd":-0.01`, `key "laptop": monthly_usd must not be negative`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, prefix+tc.fields+`}]}`))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		c := &Config{Ollama: []OllamaSpec{{Name: "local"}}, Keys: []KeySpec{{Name: "laptop", TokenEnv: "LAPTOP", MonthlyUSD: v}}}
+		err := c.Normalize()
+		if err == nil || !strings.Contains(err.Error(), `key "laptop": monthly_usd must be finite`) {
+			t.Fatalf("Normalize monthly_usd=%v err = %v, want a finiteness refusal", v, err)
+		}
+	}
+}
+
+// A server that lists its own models is known to the file by its prefix; one
+// with a models list answers for exactly those ids.
+func TestSelectorsAcceptOpenAITargets(t *testing.T) {
+	const entries = `"openai":[` +
+		`{"name":"gpu1","base_url":"http://127.0.0.1:8001/v1","prefix":"gpu1:"},` +
+		`{"name":"gpu2","base_url":"http://127.0.0.1:8002/v1","prefix":"gpu2:"},` +
+		`{"name":"lan1","base_url":"http://10.0.0.5:8000/v1","prefix":"lan1:","remote":true},` +
+		`{"name":"lan2","base_url":"http://10.0.0.6:8000/v1","prefix":"lan2:","remote":true},` +
+		`{"name":"pinned","base_url":"http://127.0.0.1:8003/v1","prefix":"p:","models":["m1"]},` +
+		`{"name":"bare","base_url":"http://127.0.0.1:8004/v1"},` +
+		`{"name":"barepinned","base_url":"http://127.0.0.1:8005/v1","models":["org/m2"]}]`
+	cases := []struct{ name, targets, want string }{
+		{"two discovered servers", `["gpu1:Qwen/Qwen3-0.6B","gpu2:Qwen/Qwen3-0.6B"]`, ""},
+		{"with a llamacpp model", `["qwen3-4b","llama","gpu1:Qwen/Qwen3-0.6B"]`, ""},
+		{"declared models", `["p:m1","org/m2"]`, ""},
+		{"all remote", `["lan1:m","lan2:m"]`, ""},
+		{"not in the models list", `["p:nope"]`, "not a model id or alias"},
+		{"prefix with no model", `["gpu1:"]`, "not a model id"},
+		{"discovered without a prefix", `["Qwen/Qwen3-0.6B"]`, "needs that entry's prefix"},
+		{"local and remote", `["gpu1:m","lan1:m"]`, "use a route with an on list"},
+		{"llamacpp alias and remote", `["llama","lan1:m"]`, "use a route with an on list"},
+	}
+	for _, tc := range cases {
+		_, err := Load(write(t, `{`+selectorModels+`,`+entries+`,"selectors":{"big":{"strategy":"least_busy","targets":`+tc.targets+`}}}`))
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestOpenAICapabilities(t *testing.T) {
+	load := func(caps string) (*Config, error) {
+		return Load(write(t, `{"openai":[{"name":"vllm","base_url":"http://127.0.0.1:8000/v1","capabilities":`+caps+`}]}`))
+	}
+	c, err := load(`["embedding"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.OpenAI[0].Capabilities; len(got) != 1 || got[0] != CapEmbedding {
+		t.Fatalf("capabilities = %v", got)
+	}
+	for caps, want := range map[string]string{
+		`["tools"]`:       `openai "vllm": capability "tools" must be`,
+		`["chat","chat"]`: `listed twice`,
+	} {
+		if _, err := load(caps); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", caps, err, want)
+		}
 	}
 }

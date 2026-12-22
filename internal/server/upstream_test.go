@@ -32,6 +32,7 @@ func TestUpstreamStripsHubCredentials(t *testing.T) {
 	s.SetKeys([]Key{{Name: "root", Token: "sk-root", Scope: []string{"admin"}, Admin: true}})
 
 	req := httptest.NewRequest(http.MethodGet, "/upstream/gpu/slots", nil)
+	req.Host = hubHost
 	req.Header.Set("Authorization", "Bearer sk-root")
 	req.Header.Set("Cookie", "session=abc")
 	req.Header.Set("Proxy-Authorization", "Basic Zm9vOmJhcg==")
@@ -88,6 +89,7 @@ func TestUpstreamTraversalVariantsAndQuery(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/upstream/fake/slots?x=1&y=two", nil)
+	req.Host = hubHost
 	req.Header.Set("Authorization", "Bearer sk-root")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -115,6 +117,7 @@ func TestUpstreamHandlerRejectsTraversalPathValues(t *testing.T) {
 	for _, rel := range []string{"..", "../etc", "a/../../etc", "/etc"} {
 		t.Run(rel, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/upstream/fake/x", nil)
+			req.Host = hubHost
 			req.SetPathValue("backend", "fake")
 			req.SetPathValue("path", rel)
 			rec := httptest.NewRecorder()

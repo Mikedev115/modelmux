@@ -225,7 +225,10 @@ func (f *fake) models(w http.ResponseWriter, r *http.Request) {
 
 func (f *fake) chat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Stream bool `json:"stream"`
+		Stream        bool `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	_ = json.Unmarshal(body, &req)
@@ -241,7 +244,8 @@ func (f *fake) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Stream {
-		f.streamChat(w)
+		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+		f.streamChat(w, includeUsage)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -258,10 +262,11 @@ func (f *fake) chat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// streamChat writes the SSE frames a llama-server sends: chunks, then the
+// streamChat writes the SSE frames a llama-server sends: chunks, an optional
+// final usage chunk when stream_options.include_usage asked for it, then the
 // terminator. Each frame is flushed, so a reader that stops at [DONE] does not
 // wait for a closing connection.
-func (f *fake) streamChat(w http.ResponseWriter) {
+func (f *fake) streamChat(w http.ResponseWriter, includeUsage bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
@@ -289,6 +294,16 @@ func (f *fake) streamChat(w http.ResponseWriter) {
 	frame(chunk(map[string]any{"role": "assistant"}, nil))
 	frame(chunk(map[string]any{"content": f.opts.chatText}, nil))
 	frame(chunk(map[string]any{}, "stop"))
+	if includeUsage {
+		frame(map[string]any{
+			"id":      "chatcmpl-fake",
+			"object":  "chat.completion.chunk",
+			"created": f.start.Unix(),
+			"model":   "fake-model",
+			"choices": []any{},
+			"usage":   map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	if flush != nil {
 		flush.Flush()

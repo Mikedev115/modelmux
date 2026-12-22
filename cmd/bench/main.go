@@ -21,34 +21,39 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 type result struct {
-	Index   int     `json:"index"`
-	TTFTms  float64 `json:"ttft_ms"`
-	TotalMs float64 `json:"total_ms"`
-	Chunks  int     `json:"chunks"`
-	Tokens  int     `json:"tokens,omitempty"`
-	TokPerS float64 `json:"tok_s,omitempty"`
-	Err     string  `json:"error,omitempty"`
+	Index      int     `json:"index"`
+	OverheadMs int     `json:"overhead_ms"`
+	TTFTms     float64 `json:"ttft_ms"`
+	TotalMs    float64 `json:"total_ms"`
+	Chunks     int     `json:"chunks"`
+	Tokens     int     `json:"tokens,omitempty"`
+	TokPerS    float64 `json:"tok_s,omitempty"`
+	Err        string  `json:"error,omitempty"`
 }
 
 type summary struct {
-	Model       string   `json:"model"`
-	Requests    int      `json:"requests"`
-	Concurrency int      `json:"concurrency"`
-	Errors      int      `json:"errors"`
-	TTFTP50     float64  `json:"ttft_ms_p50"`
-	TTFTP95     float64  `json:"ttft_ms_p95"`
-	TotalP50    float64  `json:"total_ms_p50"`
-	TotalP95    float64  `json:"total_ms_p95"`
-	TokPerSP50  float64  `json:"tok_s_p50,omitempty"`
-	UsageSeen   int      `json:"usage_seen"`
-	WallS       float64  `json:"wall_s"`
-	Failures    []string `json:"failures,omitempty"`
+	Model           string   `json:"model"`
+	Requests        int      `json:"requests"`
+	Concurrency     int      `json:"concurrency"`
+	Errors          int      `json:"errors"`
+	OverheadP50     *float64 `json:"overhead_ms_p50,omitempty"`
+	OverheadP95     *float64 `json:"overhead_ms_p95,omitempty"`
+	OverheadSamples int      `json:"overhead_samples"`
+	TTFTP50         float64  `json:"ttft_ms_p50"`
+	TTFTP95         float64  `json:"ttft_ms_p95"`
+	TotalP50        float64  `json:"total_ms_p50"`
+	TotalP95        float64  `json:"total_ms_p95"`
+	TokPerSP50      float64  `json:"tok_s_p50,omitempty"`
+	UsageSeen       int      `json:"usage_seen"`
+	WallS           float64  `json:"wall_s"`
+	Failures        []string `json:"failures,omitempty"`
 }
 
 func main() {
@@ -115,12 +120,12 @@ func one(client *http.Client, base, token, model, prompt string, index int) resu
 		"messages":       []map[string]string{{"role": "user", "content": prompt}},
 	})
 	if err != nil {
-		return result{Index: index, Err: err.Error()}
+		return result{Index: index, OverheadMs: -1, Err: err.Error()}
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		strings.TrimRight(base, "/")+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return result{Index: index, Err: err.Error()}
+		return result{Index: index, OverheadMs: -1, Err: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -130,12 +135,13 @@ func one(client *http.Client, base, token, model, prompt string, index int) resu
 	started := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return result{Index: index, Err: err.Error()}
+		return result{Index: index, OverheadMs: -1, Err: err.Error()}
 	}
 	defer resp.Body.Close()
+	overhead := parseOverhead(resp.Header.Get("X-Modelmux-Overhead-Ms"))
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return result{Index: index, Err: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
+		return result{Index: index, OverheadMs: overhead, Err: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
 	}
 
 	var ttft time.Duration
@@ -182,7 +188,7 @@ func one(client *http.Client, base, token, model, prompt string, index int) resu
 	}
 	total := time.Since(started)
 
-	r := result{Index: index, TTFTms: ms(ttft), TotalMs: ms(total), Chunks: chunks, Tokens: tokens}
+	r := result{Index: index, OverheadMs: overhead, TTFTms: ms(ttft), TotalMs: ms(total), Chunks: chunks, Tokens: tokens}
 	if tokens > 0 && total > ttft {
 		r.TokPerS = float64(tokens) / (total - ttft).Seconds()
 	}
@@ -191,7 +197,7 @@ func one(client *http.Client, base, token, model, prompt string, index int) resu
 
 func summarize(model string, conc int, results []result, wall time.Duration) summary {
 	out := summary{Model: model, Requests: len(results), Concurrency: conc, WallS: math.Round(wall.Seconds()*100) / 100}
-	var ttfts, totals, rates []float64
+	var ttfts, totals, rates, overheads []float64
 	for _, r := range results {
 		if r.Err != "" {
 			out.Errors++
@@ -207,12 +213,36 @@ func summarize(model string, conc int, results []result, wall time.Duration) sum
 		if r.TokPerS > 0 {
 			rates = append(rates, r.TokPerS)
 		}
+		if r.OverheadMs >= 0 {
+			overheads = append(overheads, float64(r.OverheadMs))
+		}
 	}
 	out.TTFTP50, out.TTFTP95 = pct(ttfts, 50), pct(ttfts, 95)
 	out.TotalP50, out.TotalP95 = pct(totals, 50), pct(totals, 95)
 	out.TokPerSP50 = pct(rates, 50)
 	out.UsageSeen = len(rates)
+	out.OverheadSamples = len(overheads)
+	if len(overheads) > 0 {
+		p50 := pct(overheads, 50)
+		p95 := pct(overheads, 95)
+		out.OverheadP50, out.OverheadP95 = &p50, &p95
+	}
 	return out
+}
+
+// parseOverhead turns the hub's X-Modelmux-Overhead-Ms header into
+// milliseconds. A missing, unparsable or negative value is -1: the request
+// still counts, it just has no overhead sample.
+func parseOverhead(v string) int {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return -1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
 }
 
 func pct(v []float64, p float64) float64 {
@@ -235,6 +265,9 @@ func printTable(s summary) {
 	fmt.Printf("model %s · %d requests · concurrency %d · wall %.2fs\n", s.Model, s.Requests, s.Concurrency, s.WallS)
 	fmt.Printf("ttft ms   p50 %8.1f   p95 %8.1f\n", s.TTFTP50, s.TTFTP95)
 	fmt.Printf("total ms  p50 %8.1f   p95 %8.1f\n", s.TotalP50, s.TotalP95)
+	if s.OverheadSamples > 0 && s.OverheadP50 != nil && s.OverheadP95 != nil {
+		fmt.Printf("overhead ms p50 %8.1f  p95 %8.1f   (%d samples)\n", *s.OverheadP50, *s.OverheadP95, s.OverheadSamples)
+	}
 	if s.UsageSeen > 0 {
 		fmt.Printf("tok/s     p50 %8.1f   (%d/%d answers reported usage)\n", s.TokPerSP50, s.UsageSeen, s.Requests)
 	} else {

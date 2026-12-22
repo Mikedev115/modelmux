@@ -486,8 +486,8 @@ func TestTokenSaverOversized(t *testing.T) {
 	if !bytes.Equal(got, body) {
 		t.Fatalf("oversized unchanged body was modified: got %d bytes want %d", len(got), len(body))
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("oversized body took %v, want under 5s", elapsed)
+	if limit := 5 * time.Second * raceSlowdown; elapsed > limit {
+		t.Fatalf("oversized body took %v, want under %v", elapsed, limit)
 	}
 
 	safeGot := applyTokenSaver("safe", body)

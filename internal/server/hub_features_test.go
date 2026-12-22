@@ -47,6 +47,7 @@ func TestAnthropicMessagesAdapterNonStreamAndStream(t *testing.T) {
 	// 1. Non-stream with x-api-key auth + system prompt + tools
 	reqBody := `{"model":"qwen3:32b","max_tokens":256,"system":"Be concise.","tools":[{"name":"get_weather","description":"Weather lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Weather in Bangkok?"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody))
+	req.Host = hubHost
 	req.Header.Set("x-api-key", "sk-ant-test")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -81,6 +82,7 @@ func TestAnthropicMessagesAdapterNonStreamAndStream(t *testing.T) {
 
 	// 2. Streaming SSE translation
 	streamReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"qwen3:32b","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Hi"}]}`))
+	streamReq.Host = hubHost
 	streamReq.Header.Set("x-api-key", "sk-ant-test")
 	streamRec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(streamRec, streamReq)

@@ -265,18 +265,25 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 		servedBy = chosen.b.Name()
 	}
 	var usage tokenUsage
+	targetID := chosen.id
+	if targetID == "" {
+		targetID = model
+	}
 	audit := func(status int) {
 		usage.normalize()
+		s.observeAnswered(chosen.id, status, started)
 		s.metrics.request(req.Model, status)
 		if usage.Total > 0 {
 			s.modelLimits.recordTokens(req.Model, usage.Total)
 			if chosen.id != "" && chosen.id != req.Model {
 				s.modelLimits.recordTokens(chosen.id, usage.Total)
 			}
+			s.recordKeyTokens(r, usage.Total)
 		}
 		s.analytics.record(usageEvent{
 			Key:      keyName,
 			Model:    req.Model,
+			Target:   targetID,
 			Backend:  servedBy,
 			Protocol: "ollama",
 			Status:   status,
@@ -284,6 +291,7 @@ func (s *Server) ollamaChatLike(w http.ResponseWriter, r *http.Request, generate
 			Input:    usage.Input,
 			Output:   usage.Output,
 			Total:    usage.Total,
+			CostUSD:  s.costFor(s.configSnap(), targetID, req.Model, usage.Input, usage.Output),
 			Rejected: status == http.StatusTooManyRequests,
 		})
 		slog.Info("request", "key", keyName, "model", req.Model, "kind", "ollama", "inflight", inflightID, "backend", servedBy, "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body), "in_tokens", usage.Input, "out_tokens", usage.Output)

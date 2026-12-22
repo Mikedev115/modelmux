@@ -54,6 +54,7 @@ func newTokenSaverServer(t *testing.T, mode string) (*Server, *[]byte) {
 func tokenSaverPost(t *testing.T, s *Server, path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req.Host = hubHost
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
 		req.Header.Set(k, v)
