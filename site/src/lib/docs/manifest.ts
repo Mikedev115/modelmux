@@ -15,6 +15,7 @@ export type DocEntry = {
 
 export const DOCS: readonly DocEntry[] = [
   { slug: "", key: "overview", group: "start", en: "README.md", th: "README.th.md" },
+  { slug: "install", key: "install", group: "start", en: "docs/install.md", th: "docs/install.th.md" },
   { slug: "cli", key: "cli", group: "start", en: "docs/cli.md", th: "docs/cli.th.md" },
   { slug: "agents", key: "agents", group: "ref", en: "docs/agents.md", th: "docs/agents.th.md" },
   { slug: "security", key: "security", group: "ref", en: "SECURITY.md", th: "SECURITY.th.md" },

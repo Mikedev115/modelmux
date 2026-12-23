@@ -50,6 +50,9 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			if b.BudgetMB > 0 {
 				line += fmt.Sprintf(", %d/%d MB", b.UsedMB, b.BudgetMB)
 			}
+			if b.Problem != nil {
+				line += " offline (" + b.Problem.Code + ")"
+			}
 			fmt.Fprintln(stdout, "backend "+line)
 		}
 		for _, m := range state.Models {
@@ -59,6 +62,15 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			}
 			if m.Loaded {
 				line += " loaded"
+			}
+			if st := m.Status; st != nil {
+				line += " " + st.Phase
+				if st.Progress != nil {
+					line += fmt.Sprintf(" %.0f%%", *st.Progress*100)
+				}
+				if st.Code != "" {
+					line += " (" + st.Code + ")"
+				}
 			}
 			fmt.Fprintln(stdout, "model "+line)
 		}
@@ -146,6 +158,9 @@ type stateView struct {
 		Remote   bool   `json:"remote"`
 		BudgetMB int    `json:"budget_mb"`
 		UsedMB   int    `json:"used_mb"`
+		Problem  *struct {
+			Code string `json:"code"`
+		} `json:"problem"`
 	} `json:"backends"`
 	Models []struct {
 		ID            string `json:"id"`
@@ -153,6 +168,11 @@ type stateView struct {
 		Remote        bool   `json:"remote"`
 		ContextLength int    `json:"context_length"`
 		Loaded        bool   `json:"loaded"`
+		Status        *struct {
+			Phase    string   `json:"phase"`
+			Progress *float64 `json:"progress"`
+			Code     string   `json:"code"`
+		} `json:"status"`
 	} `json:"models"`
 }
 

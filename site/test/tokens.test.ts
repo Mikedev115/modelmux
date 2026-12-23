@@ -47,8 +47,8 @@ const SITE = [
   ["--radius-sm", "8px"],
   ["--radius-md", "12px"],
   ["--radius-lg", "18px"],
-  ["--sans", '"IBM Plex Sans Thai Looped", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Thai", "Sarabun", sans-serif'],
-  ["--mono", 'ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace'],
+  ["--sans", '"Inter", "IBM Plex Sans Thai", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Noto Sans Thai", system-ui, sans-serif'],
+  ["--mono", 'ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace'],
   ["--ease", "cubic-bezier(0.22, 1, 0.36, 1)"],
   ["--spring", "cubic-bezier(0.34, 1.56, 0.64, 1)"],
 ] as const;
@@ -176,7 +176,7 @@ describe("tokens.css", () => {
     expect(site.map((f) => [f.weight, f.range])).toEqual(hubFaces.slice(0, 8).map((f) => [f.weight, f.range]));
     expect(new Set(site.map((f) => f.weight))).toEqual(new Set(["400", "500", "600", "700"]));
     for (const face of site) {
-      expect(face.family).toBe('"IBM Plex Sans Thai Looped"');
+      expect(['"Inter"', '"IBM Plex Sans Thai"']).toContain(face.family);
       expect(face.src).toMatch(/^url\("\/modelmux\/fonts\/[a-z0-9-]+\.woff2"\) format\("woff2"\)$/);
     }
   });

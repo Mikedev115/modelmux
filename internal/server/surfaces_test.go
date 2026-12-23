@@ -144,6 +144,7 @@ func TestUpstreamAdminOnlyAndNoTraversal(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/upstream/fake/slots?x=1", nil)
+	req.Host = hubHost
 	req.Header.Set("Authorization", "Bearer sk-root")
 	req.Header.Set("X-Debug", "yes")
 	rec := httptest.NewRecorder()

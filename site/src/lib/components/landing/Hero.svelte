@@ -4,7 +4,7 @@
   import { GITHUB_URL } from "#lib/nav.ts";
   import { docHref } from "#lib/route.ts";
 
-  let { lang }: { lang: Lang } = $props();
+  let { lang, version }: { lang: Lang; version: string } = $props();
   const t = $derived(dict(lang));
   const h = $derived(t.landing.hero);
 </script>
@@ -20,7 +20,8 @@
       <CopyButton text={h.command} label={t.docsUi.copy} copied={t.docsUi.copied} />
     </div>
     <div class="hero-actions">
-      <a class="btn btn-primary" href={docHref(lang, "")}>{h.ctaStart}</a>
+      <a class="btn btn-primary" href="#install">{h.ctaDownload}<span class="hero-version">v{version}</span></a>
+      <a class="btn btn-ghost" href={docHref(lang, "")}>{h.ctaStart}</a>
       <a class="btn btn-ghost" href={GITHUB_URL} target="_blank" rel="noopener">
         {h.ctaGithub}<span class="sr-only"> {t.nav.externalSr}</span>
       </a>

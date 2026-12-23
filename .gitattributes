@@ -1,0 +1,4 @@
+# The Linux packaging scripts run under bash and dpkg-deb; a CRLF checkout on
+# Windows breaks them with "$'\r': command not found".
+*.sh text eol=lf
+installer/linux/* text eol=lf

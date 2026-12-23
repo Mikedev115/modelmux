@@ -292,16 +292,12 @@ func TestOpenAIEndpointPostPath(t *testing.T) {
 	}
 }
 
+// The hub asks this server for answers and never manages it: it was running
+// before the hub started.
 func TestOpenAIEndpointIsInferenceOnly(t *testing.T) {
 	b := NewOpenAIEndpoint("mag", "http://127.0.0.1:10100/inference/v1", "")
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close = %v, want nil", err)
-	}
-	if _, ok := interface{}(b).(Embedder); ok {
-		t.Error("OpenAIEndpoint implements Embedder, want inference-only")
-	}
-	if _, ok := interface{}(b).(Ranker); ok {
-		t.Error("OpenAIEndpoint implements Ranker, want inference-only")
 	}
 	if _, ok := interface{}(b).(Readiness); ok {
 		t.Error("OpenAIEndpoint implements Readiness, want inference-only")
@@ -321,5 +317,138 @@ func TestOpenAIEndpointIsInferenceOnly(t *testing.T) {
 		} `json:"data"`
 	}{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+var (
+	_ Embedder = (*OpenAIEndpoint)(nil)
+	_ Ranker   = (*OpenAIEndpoint)(nil)
+)
+
+// vLLM and SGLang report the context window as max_model_len, and null when
+// they do not know it.
+func TestOpenAIEndpointReadsMaxModelLen(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"Qwen/Qwen3-0.6B","owned_by":"vllm","max_model_len":32768},
+			{"id":"both","context_length":4096,"max_model_len":8192},
+			{"id":"unknown","max_model_len":null},
+			{"id":"huge","max_model_len":99999999}
+		]}`)
+	}))
+	defer ts.Close()
+
+	list, err := NewOpenAIEndpoint("vllm", ts.URL+"/v1", "").Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int{32768, 4096, 0, 4_000_000}
+	if len(list) != len(want) {
+		t.Fatalf("models = %+v, want %d", list, len(want))
+	}
+	for i, w := range want {
+		if list[i].ContextLength != w {
+			t.Errorf("%s context = %d, want %d", list[i].ID, list[i].ContextLength, w)
+		}
+	}
+}
+
+// The declared capabilities replace the chat default for discovered and pinned
+// models alike, and a caller's slice cannot reach the endpoint's own.
+func TestOpenAIEndpointCapabilities(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	}))
+	defer ts.Close()
+
+	for _, pinned := range []bool{false, true} {
+		b := NewOpenAIEndpoint("vllm", ts.URL+"/v1", "")
+		if pinned {
+			b.SetModels([]string{"m1"})
+		}
+		b.SetCapabilities([]string{CapEmbedding})
+		for range 2 {
+			list, err := b.Models(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list) != 1 || len(list[0].Capabilities) != 1 || list[0].Capabilities[0] != CapEmbedding {
+				t.Fatalf("pinned %v: models = %+v, want embedding only", pinned, list)
+			}
+		}
+	}
+}
+
+func TestOpenAIEndpointEmbedForwards(t *testing.T) {
+	const answer = `{"data":[{"index":0,"embedding":[0.1]}]}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/v1/embeddings" || string(got) != `{"model":"m1","input":"hi"}` {
+			t.Errorf("request = %s %s", r.URL.Path, got)
+		}
+		if auth := r.Header.Get("Authorization"); auth != "Bearer tok" {
+			t.Errorf("Authorization = %q", auth)
+		}
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer ts.Close()
+
+	resp, err := NewOpenAIEndpoint("vllm", ts.URL+"/v1", "tok").Embed(context.Background(), "m1", []byte(`{"model":"m1","input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, _ := io.ReadAll(resp.Body); string(got) != answer {
+		t.Fatalf("answer = %s", got)
+	}
+}
+
+func TestOpenAIEndpointRerankShapes(t *testing.T) {
+	const jina = `{"id":"rerank-1","results":[{"index":1,"relevance_score":0.9}]}`
+	cases := []struct {
+		name, answer, want, wantErr string
+		status                      int
+	}{
+		{name: "vllm passes through", status: 200, answer: jina, want: jina},
+		{name: "sglang array becomes jina", status: 200,
+			answer: `[{"score":0.9,"document":"b","index":1,"meta_info":{"id":"x"}},{"score":0,"index":0}]`,
+			want:   `{"model":"m1","results":[{"index":1,"relevance_score":0.9,"document":{"text":"b"}},{"index":0,"relevance_score":0}]}`},
+		{name: "sglang multimodal document kept", status: 200,
+			answer: `[{"score":0.5,"document":[{"type":"text","text":"b"}],"index":0}]`,
+			want:   `{"model":"m1","results":[{"index":0,"relevance_score":0.5,"document":[{"type":"text","text":"b"}]}]}`},
+		{name: "empty array", status: 200, answer: `[]`, want: `{"model":"m1","results":[]}`},
+		{name: "no score refused", status: 200, answer: `[{"index":0}]`, wantErr: "no index or score"},
+		{name: "refusal untouched", status: 400, answer: `["not reranker"]`, want: `["not reranker"]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/rerank" {
+					t.Errorf("path = %q", r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.answer)
+			}))
+			defer ts.Close()
+
+			resp, err := NewOpenAIEndpoint("e", ts.URL+"/v1", "").Rerank(context.Background(), "m1", []byte(`{}`))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.status || string(got) != tc.want {
+				t.Fatalf("answer = %d %s, want %d %s", resp.StatusCode, got, tc.status, tc.want)
+			}
+			if tc.status == 200 && resp.ContentLength != int64(len(got)) {
+				t.Errorf("ContentLength = %d, body is %d", resp.ContentLength, len(got))
+			}
+		})
 	}
 }

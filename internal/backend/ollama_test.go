@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/Mikedev115/modelmux/internal/config"
 )
@@ -293,9 +292,7 @@ func TestOllamaTagsCacheTTL(t *testing.T) {
 		t.Fatalf("tags hits = %d, want 1 within the TTL", got)
 	}
 
-	o.mu.Lock()
-	o.fetched = time.Now().Add(-(ollamaTagsTTL + time.Second))
-	o.mu.Unlock()
+	o.tags.forget()
 	if ok, err := o.Has(context.Background(), "m1"); err != nil || !ok {
 		t.Fatalf("Has after TTL = %v, %v", ok, err)
 	}

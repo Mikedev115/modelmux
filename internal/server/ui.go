@@ -33,6 +33,7 @@ var uiPages = map[string]bool{
 	"/models":    true,
 	"/backends":  true,
 	"/routes":    true,
+	"/knowledge": true,
 	"/analytics": true,
 	"/settings":  true,
 	"/try":       true,

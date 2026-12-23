@@ -239,3 +239,34 @@ func TestNormalizeFailureLeavesAliasOfUntouched(t *testing.T) {
 		}
 	})
 }
+
+func TestUpsertModelSettingKeepsPricingAndCache(t *testing.T) {
+	c := starter()
+	ms := ModelSetting{
+		Pricing: &ModelPricing{InputPerMtok: 0.25, OutputPerMtok: 1},
+		Cache:   &ModelCache{TTL: "2m", MaxEntries: 64, MaxBytes: 4096},
+	}
+	c.UpsertModelSetting("m", ms)
+	got, ok := c.ModelSettings["m"]
+	if !ok {
+		t.Fatal("model setting was not stored")
+	}
+	if got.Pricing == nil || *got.Pricing != *ms.Pricing {
+		t.Fatalf("pricing = %+v, want %+v", got.Pricing, ms.Pricing)
+	}
+	if got.Cache == nil || *got.Cache != *ms.Cache {
+		t.Fatalf("cache = %+v, want %+v", got.Cache, ms.Cache)
+	}
+	c.UpsertModelSetting("m", ModelSetting{})
+	if _, ok := c.ModelSettings["m"]; ok {
+		t.Fatal("an empty setting should remove the entry")
+	}
+}
+
+func TestUpsertKeyKeepsBudgets(t *testing.T) {
+	c := starter()
+	c.UpsertKey(KeySpec{Name: "laptop", TokenEnv: "LAPTOP", TPM: 1000, DailyTokens: 5000, MonthlyUSD: 9.5})
+	if len(c.Keys) != 1 || c.Keys[0].TPM != 1000 || c.Keys[0].DailyTokens != 5000 || c.Keys[0].MonthlyUSD != 9.5 {
+		t.Fatalf("key budgets lost: %+v", c.Keys)
+	}
+}

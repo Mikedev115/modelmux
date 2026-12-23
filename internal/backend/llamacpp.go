@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mikedev115/modelmux/internal/config"
@@ -42,13 +46,9 @@ type SpawnFunc func(bin string, args, env []string) (Process, error)
 // port and extra flags all come from the configuration file, and a model id
 // only selects an entry that already exists.
 type LlamaCPP struct {
-	name  string
-	bin   string
-	idle  time.Duration
-	start time.Duration
-	// budget is the declared ceiling in MB over every model that is
-	// resident or loading; zero means no ceiling.
-	budget int
+	name string
+	// limits is replaced whole by a configuration save while requests read it.
+	limits atomic.Pointer[llamaLimits]
 
 	client *http.Client
 	spawn  SpawnFunc
@@ -66,6 +66,19 @@ type LlamaCPP struct {
 	// it, so a waiter that can never fit cannot block one that would.
 	waiters    []waiter
 	nextWaiter uint64
+	// leaving are the models a save took out of the configuration whose
+	// processes are still being stopped: they hold memory until they are gone.
+	leaving []*entry
+}
+
+// llamaLimits is what the backend entry declares for all of its models.
+type llamaLimits struct {
+	bin   string
+	idle  time.Duration
+	start time.Duration
+	// budget is the declared ceiling in MB over every model that is
+	// resident or loading; zero means no ceiling.
+	budget int
 }
 
 // NewLlamaCPP builds the backend over the models that already passed the
@@ -73,18 +86,15 @@ type LlamaCPP struct {
 func NewLlamaCPP(name, bin string, idle, start time.Duration, budgetMB int, models []config.LlamaModel) *LlamaCPP {
 	b := &LlamaCPP{
 		name:    name,
-		bin:     bin,
-		idle:    idle,
-		start:   start,
-		budget:  budgetMB,
 		client:  &http.Client{},
 		spawn:   execSpawn,
 		entries: map[string]*entry{},
 
 		roomChanged: make(chan struct{}),
 	}
+	b.limits.Store(&llamaLimits{bin: bin, idle: idle, start: start, budget: budgetMB})
 	for _, m := range models {
-		e := &entry{b: b, id: m.ID, spec: m, base: fmt.Sprintf("http://127.0.0.1:%d", m.Port)}
+		e := newEntry(b, m)
 		b.entries[m.ID] = e
 		b.order = append(b.order, e)
 	}
@@ -101,19 +111,20 @@ func (b *LlamaCPP) Models(ctx context.Context) ([]ModelInfo, error) {
 	out := make([]ModelInfo, 0, len(order))
 	for _, e := range order {
 		var size int64
-		if st, err := os.Stat(e.spec.Path); err == nil {
+		if st, err := os.Stat(e.spec().Path); err == nil {
 			size = st.Size()
 		}
 		e.mu.Lock()
-		loaded := e.proc != nil
+		loaded, status := e.proc != nil, e.statusLocked()
 		e.mu.Unlock()
 		out = append(out, ModelInfo{
 			ID:            e.id,
 			Backend:       b.name,
-			ContextLength: e.spec.Ctx,
+			ContextLength: e.spec().Ctx,
 			SizeBytes:     size,
 			Loaded:        loaded,
 			Capabilities:  e.capabilities(),
+			Status:        status,
 		})
 	}
 	return out, nil
@@ -127,35 +138,39 @@ func (b *LlamaCPP) Has(ctx context.Context, id string) (bool, error) {
 }
 
 func (b *LlamaCPP) OpenChat(ctx context.Context, id string, body []byte) (*http.Response, error) {
+	return b.doModelAccept(ctx, id, "/v1/chat/completions", body, "application/json, text/event-stream")
+}
+
+func (b *LlamaCPP) entry(id string) *entry {
 	b.mu.Lock()
-	e := b.entries[id]
-	b.mu.Unlock()
-	if e == nil {
-		return nil, ErrUnknownModel
+	defer b.mu.Unlock()
+	return b.entries[id]
+}
+
+// open finds the model, rewrites the body for it and wakes it. A save that
+// replaces the model in between sends the request to the replacement rather
+// than failing it.
+func (b *LlamaCPP) open(ctx context.Context, id string, body []byte) (*entry, []byte, error) {
+	for {
+		e := b.entry(id)
+		if e == nil {
+			return nil, nil, ErrUnknownModel
+		}
+		// The rewrite comes before the model is woken: a body the filters refuse
+		// must not start a process for a request that cannot be sent.
+		sent, err := e.rewriteBody(body)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = e.acquire(ctx)
+		if errors.Is(err, errRetired) && b.entry(id) != e {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		return e, sent, nil
 	}
-	// The rewrite comes before the model is woken: a body the filters refuse
-	// must not start a process for a request that cannot be sent.
-	body, err := e.rewriteBody(body)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.acquire(ctx); err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+"/v1/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		e.release()
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := b.client.Do(req)
-	if err != nil {
-		e.release()
-		return nil, err
-	}
-	resp.Body = &releaseBody{ReadCloser: resp.Body, release: e.release}
-	return resp, nil
 }
 
 // rewriteBody applies this model's filters and use_model_name to a request
@@ -164,16 +179,16 @@ func (b *LlamaCPP) OpenChat(ctx context.Context, id string, body []byte) (*http.
 // nothing on the hot path. The caller's body is never written to: an entry
 // that rewrites anything works on a freshly decoded copy.
 func (e *entry) rewriteBody(body []byte) ([]byte, error) {
-	strip, set := e.spec.FilterSpec()
-	if len(strip) == 0 && len(set) == 0 && e.spec.UseModelName == "" {
+	strip, set := e.spec().FilterSpec()
+	if len(strip) == 0 && len(set) == 0 && e.spec().UseModelName == "" {
 		return body, nil
 	}
 	out, err := ApplyRequestFilters(body, strip, set)
 	if err != nil {
 		return nil, fmt.Errorf("model %q: %w", e.id, err)
 	}
-	if e.spec.UseModelName != "" {
-		return SetModelName(out, e.spec.UseModelName)
+	if e.spec().UseModelName != "" {
+		return SetModelName(out, e.spec().UseModelName)
 	}
 	return out, nil
 }
@@ -181,10 +196,10 @@ func (e *entry) rewriteBody(body []byte) ([]byte, error) {
 // capabilities is what this model advertises: the operator's list when one is
 // declared, else what its kind implies.
 func (e *entry) capabilities() []string {
-	if len(e.spec.Capabilities) > 0 {
-		return append([]string(nil), e.spec.Capabilities...)
+	if len(e.spec().Capabilities) > 0 {
+		return append([]string(nil), e.spec().Capabilities...)
 	}
-	return llamaCapabilities(e.spec.Kind)
+	return llamaCapabilities(e.spec().Kind)
 }
 
 // llamaCapabilities reads the declared kind. Vision is not a kind here: the
@@ -228,17 +243,8 @@ func (b *LlamaCPP) PostPath(ctx context.Context, id, path string, body []byte) (
 // doModelAccept is doModel with the Accept header a chat-shaped client sends;
 // an empty accept leaves it out.
 func (b *LlamaCPP) doModelAccept(ctx context.Context, id, path string, body []byte, accept string) (*http.Response, error) {
-	b.mu.Lock()
-	e := b.entries[id]
-	b.mu.Unlock()
-	if e == nil {
-		return nil, ErrUnknownModel
-	}
-	body, err := e.rewriteBody(body)
+	e, body, err := b.open(ctx, id, body)
 	if err != nil {
-		return nil, err
-	}
-	if err := e.acquire(ctx); err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+path, bytes.NewReader(body))
@@ -286,13 +292,14 @@ func (b *LlamaCPP) Unload(id string) error {
 	return e.unload()
 }
 
-// Close stops every process this backend started.
+// Close stops every process this backend started, a model still loading
+// included, and starts no more.
 func (b *LlamaCPP) Close() error {
 	b.mu.Lock()
 	order := append([]*entry(nil), b.order...)
 	b.mu.Unlock()
 	for _, e := range order {
-		e.stop()
+		e.retire()
 	}
 	return nil
 }
@@ -301,8 +308,15 @@ func (b *LlamaCPP) Close() error {
 type entry struct {
 	b    *LlamaCPP
 	id   string
-	spec config.LlamaModel
 	base string
+	// conf is what hub.json declares for this model. A save replaces it when
+	// the process it describes is still the right one; read it through spec.
+	conf atomic.Pointer[config.LlamaModel]
+	// gone is closed when this entry leaves the configuration or the backend
+	// closes. Nothing may start a process for it afterwards: no one would be
+	// left to stop it.
+	gone     chan struct{}
+	goneOnce sync.Once
 
 	mu       sync.Mutex
 	proc     Process
@@ -310,6 +324,34 @@ type entry struct {
 	inflight int
 	lastUsed time.Time
 	timer    *time.Timer
+	// What statusLocked reports: the phase under way and since when, how long
+	// the last load took, and why the last start failed.
+	phase      string
+	phaseAt    time.Time
+	progress   *float64
+	lastLoad   time.Duration
+	failCode   string
+	failDetail string
+}
+
+func newEntry(b *LlamaCPP, m config.LlamaModel) *entry {
+	e := &entry{b: b, id: m.ID, base: fmt.Sprintf("http://127.0.0.1:%d", m.Port), gone: make(chan struct{})}
+	e.conf.Store(&m)
+	return e
+}
+
+func (e *entry) spec() *config.LlamaModel { return e.conf.Load() }
+
+// errRetired says the entry a request was holding left the configuration.
+var errRetired = errors.New("the model was changed or removed while the request waited for it")
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // acquire makes sure the model's process is running and counts this request,
@@ -318,6 +360,10 @@ type entry struct {
 func (e *entry) acquire(ctx context.Context) error {
 	for {
 		e.mu.Lock()
+		if closed(e.gone) {
+			e.mu.Unlock()
+			return errRetired
+		}
 		if e.starting != nil {
 			ch := e.starting
 			e.mu.Unlock()
@@ -328,6 +374,11 @@ func (e *entry) acquire(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
+		if e.proc != nil && closed(e.proc.Exited()) {
+			// The watcher is about to say the same; this request must not be
+			// sent to a port nothing listens on while it gets there.
+			e.crashedLocked()
+		}
 		if e.proc != nil {
 			e.inflight++
 			e.lastUsed = time.Now()
@@ -336,20 +387,30 @@ func (e *entry) acquire(ctx context.Context) error {
 			return nil
 		}
 		e.starting = make(chan struct{})
+		e.enterLocked(phaseWaiting)
 		e.mu.Unlock()
 
 		err := e.b.makeRoom(ctx, e)
 		var p Process
 		if err == nil {
+			e.mu.Lock()
+			e.enterLocked(phaseLoading)
+			e.mu.Unlock()
 			p, err = e.startProcess()
 		}
 
 		e.mu.Lock()
+		if err == nil && closed(e.gone) {
+			_ = p.Kill()
+			err = errRetired
+		}
 		if err == nil {
 			e.proc = p
 			e.inflight++
 			e.lastUsed = time.Now()
+			go e.watch(p)
 		}
+		e.startedLocked(err)
 		close(e.starting)
 		e.starting = nil
 		e.mu.Unlock()
@@ -364,15 +425,36 @@ func (e *entry) acquire(ctx context.Context) error {
 	}
 }
 
+// watch waits for the process to end. One nothing here stopped has crashed, and
+// forgetting it is what lets the next request start another: kept, it would
+// answer every request with a refused connection and be reported as loaded.
+func (e *entry) watch(p Process) {
+	<-p.Exited()
+	e.mu.Lock()
+	if e.proc != p {
+		e.mu.Unlock()
+		return
+	}
+	e.crashedLocked()
+	e.mu.Unlock()
+	e.b.notifyRoom()
+}
+
+// crashedLocked forgets a process that ended on its own, with mu held.
+func (e *entry) crashedLocked() {
+	slog.Warn("llama-server exited on its own; the next request starts it again",
+		"backend", e.b.name, "model", e.id, "last_output", lastLine(e.proc.Tail()))
+	e.failCode, e.failDetail = "crashed", "llama-server exited on its own: "+lastLine(e.proc.Tail())
+	e.proc = nil
+	e.cancelTimerLocked()
+}
+
 func (e *entry) release() {
 	e.mu.Lock()
 	e.inflight--
 	last := e.inflight <= 0
 	if last {
-		if idle := e.spec.IdleFor(e.b.idle); idle > 0 {
-			e.cancelTimerLocked()
-			e.timer = time.AfterFunc(idle, e.stopIfIdle)
-		}
+		e.armIdleLocked()
 	}
 	e.mu.Unlock()
 	// A model whose last request just ended is the one a waiter can either
@@ -380,6 +462,14 @@ func (e *entry) release() {
 	// about to move.
 	if last {
 		e.b.notifyRoom()
+	}
+}
+
+// armIdleLocked starts the idle countdown over, with mu held.
+func (e *entry) armIdleLocked() {
+	e.cancelTimerLocked()
+	if idle := e.spec().IdleFor(e.b.limits.Load().idle); idle > 0 && e.proc != nil {
+		e.timer = time.AfterFunc(idle, e.stopIfIdle)
 	}
 }
 
@@ -391,51 +481,68 @@ func (e *entry) cancelTimerLocked() {
 }
 
 func (e *entry) stopIfIdle() {
-	e.mu.Lock()
-	if e.inflight > 0 || e.proc == nil {
-		e.mu.Unlock()
-		return
-	}
-	// The lock stays held across the stop: a process still shutting down
-	// holds the model's port, and a new one started beside it would fail its
-	// start-up check on a socket the old server has not released yet.
-	_ = e.proc.Stop(stopGrace)
-	e.proc = nil
-	e.mu.Unlock()
-	// Announced after the model's lock is released: the order is always the
-	// backend's lock then a model's, never the reverse.
-	e.b.notifyRoom()
+	_, _ = e.halt(func(p Process) error { return p.Stop(stopGrace) }, true)
 }
 
 func (e *entry) stop() {
-	e.mu.Lock()
-	e.cancelTimerLocked()
-	if e.proc != nil {
-		_ = e.proc.Kill()
-		e.proc = nil
-	}
-	e.mu.Unlock()
-	e.b.notifyRoom()
+	_, _ = e.halt(Process.Kill, false)
 }
 
-// unload is the operator's stop: graceful, with the lock held across it for
-// the reason stopIfIdle holds it — the port is not free until the process has
-// exited, and a start in that window would fail its check on a socket the old
-// server has not released.
-func (e *entry) unload() error {
+// halt ends the process through end and reports whether there was one. While
+// it is ending the entry reads as starting: a new process beside it would fail
+// its start-up check on a port the old one has not released, so a request for
+// this model waits, and the memory still counts. The lock is not held
+// meanwhile, because a server on Windows can take the whole grace period and
+// every listing of the models would wait with it.
+func (e *entry) halt(end func(Process) error, onlyIdle bool) (stopped bool, err error) {
 	e.mu.Lock()
-	e.cancelTimerLocked()
-	if e.proc == nil {
+	if e.proc == nil || (onlyIdle && e.inflight > 0) {
 		e.mu.Unlock()
-		return ErrUnknownModel
+		return false, nil
 	}
-	p := e.proc
-	e.proc = nil
-	err := p.Stop(stopGrace)
+	e.cancelTimerLocked()
+	p, ending := e.proc, make(chan struct{})
+	e.proc, e.starting = nil, ending
+	e.enterLocked(phaseStopping)
 	e.mu.Unlock()
+
+	err = end(p)
+
+	e.mu.Lock()
+	e.starting = nil
+	e.enterLocked("")
+	e.mu.Unlock()
+	close(ending)
+	// Announced after the model's lock is released: the order is always the
+	// backend's lock then a model's, never the reverse.
 	e.b.notifyRoom()
+	return true, err
+}
+
+// retire stops the process for good. A start under way is told to give up and
+// waited for, so no process outlives the entry that would have stopped it.
+func (e *entry) retire() {
+	e.goneOnce.Do(func() { close(e.gone) })
+	for {
+		e.mu.Lock()
+		starting := e.starting
+		e.mu.Unlock()
+		if starting == nil {
+			break
+		}
+		<-starting
+	}
+	e.stop()
+}
+
+// unload is the operator's stop: graceful, whatever is in flight.
+func (e *entry) unload() error {
+	stopped, err := e.halt(func(p Process) error { return p.Stop(stopGrace) }, false)
 	if err != nil {
 		return fmt.Errorf("stop llama-server for %q: %w", e.id, err)
+	}
+	if !stopped {
+		return ErrUnknownModel
 	}
 	return nil
 }
@@ -449,11 +556,14 @@ func (e *entry) unload() error {
 // pushes the deadline out by the configured start timeout again, so a large
 // model is killed only when the timeout passes with the load standing still.
 func (e *entry) startProcess() (Process, error) {
-	p, err := e.b.spawn(e.b.bin, e.args(), e.env())
+	if err := portFree(e.spec().Port); err != nil {
+		return nil, fmt.Errorf("start llama-server for %q: %w", e.id, err)
+	}
+	p, err := e.b.spawn(e.b.limits.Load().bin, e.args(), e.env())
 	if err != nil {
 		return nil, fmt.Errorf("start llama-server for %q: %w", e.id, err)
 	}
-	start := e.spec.StartFor(e.b.start)
+	start := e.spec().StartFor(e.b.limits.Load().start)
 	// Two failures the caller should not have to guess between: a server
 	// that never answered the check path at all, and one that answered and
 	// then stopped moving.
@@ -463,6 +573,11 @@ func (e *entry) startProcess() (Process, error) {
 	for {
 		ready, progress, message := e.probe(context.Background())
 		if ready {
+			if closed(p.Exited()) {
+				// Whoever answered, it was not the process started here: another
+				// program took the port while this one was starting.
+				return nil, fmt.Errorf("llama-server for %q %w: %s", e.id, errExitedEarly, lastLine(p.Tail()))
+			}
 			return p, nil
 		}
 		if progress != nil || message != "" {
@@ -477,26 +592,32 @@ func (e *entry) startProcess() (Process, error) {
 			// until the machine gives up rather than until the timeout.
 			lastProgress = progress
 			deadline = time.Now().Add(start)
+			e.mu.Lock()
+			e.progress = progress
+			e.mu.Unlock()
 		}
 		select {
+		case <-e.gone:
+			_ = p.Kill()
+			return nil, errRetired
 		case <-p.Exited():
-			return nil, fmt.Errorf("llama-server for %q exited while loading: %s", e.id, lastLine(p.Tail()))
+			return nil, fmt.Errorf("llama-server for %q %w: %s", e.id, errExitedEarly, lastLine(p.Tail()))
 		case <-time.After(probeInterval):
 		}
 		if time.Now().After(deadline) {
 			_ = p.Kill()
 			if answered {
-				return nil, fmt.Errorf("llama-server for %q made no loading progress for %s: %s", e.id, start, lastLine(p.Tail()))
+				return nil, fmt.Errorf("llama-server for %q made no loading progress for %s: %s (%w)", e.id, start, lastLine(p.Tail()), errStartTimeout)
 			}
-			return nil, fmt.Errorf("llama-server for %q did not answer %s within %s: %s", e.id, e.checkPath(), start, lastLine(p.Tail()))
+			return nil, fmt.Errorf("llama-server for %q did not answer %s within %s: %s (%w)", e.id, e.checkPath(), start, lastLine(p.Tail()), errStartTimeout)
 		}
 	}
 }
 
 // checkPath is what the start-up wait polls: the configured path, or /health.
 func (e *entry) checkPath() string {
-	if e.spec.CheckPath != "" {
-		return e.spec.CheckPath
+	if e.spec().CheckPath != "" {
+		return e.spec().CheckPath
 	}
 	return "/health"
 }
@@ -535,6 +656,8 @@ func probeProgress(body []byte) (progress *float64, message string) {
 	var said struct {
 		Progress *float64 `json:"progress"`
 		Message  string   `json:"message"`
+		// llama-server's own shape: {"error":{"message":"Loading model"}}.
+		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(body, &said); err != nil {
 		return nil, ""
@@ -548,6 +671,14 @@ func probeProgress(body []byte) (progress *float64, message string) {
 			v = 1
 		}
 		progress = &v
+	}
+	if said.Message == "" {
+		var inner struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(said.Error, &inner) == nil {
+			said.Message = inner.Message
+		}
 	}
 	return progress, cleanProbeMessage(said.Message)
 }
@@ -582,38 +713,40 @@ const (
 // sorted order so two starts of the same entry see the same environment.
 func (e *entry) env() []string {
 	env := os.Environ()
-	if len(e.spec.Env) == 0 {
+	if len(e.spec().Env) == 0 {
 		return env
 	}
-	keys := make([]string, 0, len(e.spec.Env))
-	for k := range e.spec.Env {
+	keys := make([]string, 0, len(e.spec().Env))
+	for k := range e.spec().Env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		env = append(env, k+"="+e.spec.Env[k])
+		env = append(env, k+"="+e.spec().Env[k])
 	}
 	return env
 }
 
 // args builds the command line entirely from the configuration entry.
-func (e *entry) args() []string {
-	args := []string{"-m", e.spec.Path, "--host", "127.0.0.1", "--port", strconv.Itoa(e.spec.Port)}
-	if e.spec.Ctx > 0 {
-		args = append(args, "-c", strconv.Itoa(e.spec.Ctx))
+func (e *entry) args() []string { return llamaArgs(e.spec()) }
+
+func llamaArgs(m *config.LlamaModel) []string {
+	args := []string{"-m", m.Path, "--host", "127.0.0.1", "--port", strconv.Itoa(m.Port)}
+	if m.Ctx > 0 {
+		args = append(args, "-c", strconv.Itoa(m.Ctx))
 	}
-	if e.spec.NGL > 0 {
-		args = append(args, "-ngl", strconv.Itoa(e.spec.NGL))
+	if m.NGL > 0 {
+		args = append(args, "-ngl", strconv.Itoa(m.NGL))
 	}
 	// The kind decides the server's mode; without the flag llama-server
 	// answers /v1/embeddings and /v1/rerank with 404.
-	switch e.spec.Kind {
+	switch m.Kind {
 	case config.KindEmbedding:
 		args = append(args, "--embeddings")
 	case config.KindRerank:
 		args = append(args, "--reranking")
 	}
-	return append(args, e.spec.Args...)
+	return append(args, m.Args...)
 }
 
 // waiter is one model's place in line for room. The id identifies the place
@@ -633,12 +766,12 @@ type waiter struct {
 // A model that is loading or streaming is never a victim: killing it would fail
 // a request that is already being served.
 func (b *LlamaCPP) makeRoom(ctx context.Context, want *entry) error {
-	if b.budget <= 0 || want.spec.RAMMB <= 0 {
+	if b.limits.Load().budget <= 0 || want.spec().RAMMB <= 0 {
 		return nil
 	}
-	if want.spec.RAMMB > b.budget {
+	if budget := b.limits.Load().budget; want.spec().RAMMB > budget {
 		// Waiting cannot help: the model is larger than the whole ceiling.
-		return fmt.Errorf("%w: %q needs %d MB, more than the whole %d MB budget", ErrNoBudget, want.id, want.spec.RAMMB, b.budget)
+		return fmt.Errorf("%w: %q needs %d MB, more than the whole %d MB budget", ErrNoBudget, want.id, want.spec().RAMMB, budget)
 	}
 	w := &waiter{want: want}
 	// Every way out of here leaves the line, including a cancelled context.
@@ -647,7 +780,7 @@ func (b *LlamaCPP) makeRoom(ctx context.Context, want *entry) error {
 	for {
 		b.mu.Lock()
 		used := b.usedLocked(want)
-		if used+want.spec.RAMMB <= b.budget {
+		if budget := b.limits.Load().budget; budget <= 0 || used+want.spec().RAMMB <= budget {
 			b.mu.Unlock()
 			return nil
 		}
@@ -668,6 +801,8 @@ func (b *LlamaCPP) makeRoom(ctx context.Context, want *entry) error {
 
 		select {
 		case <-changed:
+		case <-want.gone:
+			return errRetired
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -753,7 +888,7 @@ func (b *LlamaCPP) QueuePosition(id string) int {
 // does not have, and neither would ever start.
 func (b *LlamaCPP) usedLocked(want *entry) int {
 	used := 0
-	for _, e := range b.order {
+	for _, e := range slices.Concat(b.order, b.leaving) {
 		if e == want || b.waitingLocked(e) {
 			continue
 		}
@@ -761,7 +896,7 @@ func (b *LlamaCPP) usedLocked(want *entry) int {
 		held := e.proc != nil || e.starting != nil
 		e.mu.Unlock()
 		if held {
-			used += e.spec.RAMMB
+			used += e.spec().RAMMB
 		}
 	}
 	return used
@@ -777,7 +912,7 @@ func (b *LlamaCPP) lruLocked(want *entry) *entry {
 		// A protected model turns a full budget into an earlier queue wait,
 		// by design: the caller sleeps until the model it cannot evict lets
 		// go of its request rather than losing a model the operator pinned.
-		if e == want || e.spec.RAMMB <= 0 || e.spec.Protect {
+		if e == want || e.spec().RAMMB <= 0 || e.spec().Protect {
 			continue
 		}
 		e.mu.Lock()
@@ -799,7 +934,7 @@ func (b *LlamaCPP) lruLocked(want *entry) *entry {
 func (b *LlamaCPP) Budget() (usedMB, totalMB int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.usedLocked(nil), b.budget
+	return b.usedLocked(nil), b.limits.Load().budget
 }
 
 // releaseBody releases the model when the response body is closed, however

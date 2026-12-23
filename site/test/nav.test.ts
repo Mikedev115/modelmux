@@ -7,6 +7,7 @@ describe("navFor landing", () => {
     const nav = navFor("en", "landing", "/modelmux/");
     expect(nav.primary).toEqual([
       { href: "#features", label: "Features" },
+      { href: "#install", label: "Install" },
       { href: "#quickstart", label: "Quickstart" },
       { href: "/modelmux/docs/", label: "Docs" },
     ]);
@@ -18,6 +19,7 @@ describe("navFor landing", () => {
     const t = dict("th");
     expect(nav.primary).toEqual([
       { href: "#features", label: t.nav.features },
+      { href: "#install", label: t.nav.install },
       { href: "#quickstart", label: t.nav.quickstart },
       { href: "/modelmux/th/docs/", label: t.nav.docs },
     ]);
@@ -48,10 +50,10 @@ describe("navFor docs", () => {
       for (const section of ["landing", "docs"] as const) {
         const pathname = lang === "en" ? "/modelmux/docs/" : "/modelmux/th/docs/";
         const hrefs = navFor(lang, section, pathname).primary.map((item) => item.href);
-        for (const forbidden of ["cli", "agents", "security"]) {
+        for (const forbidden of ["install", "cli", "agents", "security"]) {
           expect(hrefs.some((href) => href.includes(`/docs/${forbidden}`))).toBe(false);
         }
-        expect(hrefs.length).toBe(section === "landing" ? 3 : 1);
+        expect(hrefs.length).toBe(section === "landing" ? 4 : 1);
       }
     }
   });

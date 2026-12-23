@@ -117,6 +117,12 @@ func TestGeneratedKeysLiveActivationRevokeAndAuthMode(t *testing.T) {
 		t.Fatalf("plaintext key leaked in /hub/v1/config")
 	}
 
+	// A second admin key: revoking the only one is refused.
+	s.mu.Lock()
+	s.keys = append(s.keys, keyEntry{k: Key{Name: "boss", Token: "boss-tok", Admin: true}})
+	s.mu.Unlock()
+	s.defaultToken = "boss-tok"
+
 	// Revoke the generated key -> immediately rejected.
 	revRec := doFrom(t, s, http.MethodPost, "/hub/v1/keys/laptop-gen/revoke", genResp.Key, `{"revoked":true}`, remoteAddr)
 	if revRec.Code != http.StatusOK {
@@ -128,9 +134,6 @@ func TestGeneratedKeysLiveActivationRevokeAndAuthMode(t *testing.T) {
 	}
 
 	// Switch to auth_mode=none on loopback -> unauthenticated loopback succeeds.
-	s.mu.Lock()
-	s.keys = append(s.keys, keyEntry{k: Key{Name: "boss", Token: "boss-tok", Admin: true}})
-	s.mu.Unlock()
 	modeRec := doFrom(t, s, http.MethodPost, "/hub/v1/auth-mode", "boss-tok", `{"auth_mode":"none"}`, loopbackAddr)
 	if modeRec.Code != http.StatusOK {
 		t.Fatalf("auth-mode none: %d %s", modeRec.Code, modeRec.Body)
@@ -164,6 +167,15 @@ func TestGatewayProtocolsCORSStreamingEnvCheckAndMaintenance(t *testing.T) {
 	if !strings.Contains(cfgRec.Body.String(), `"id":"lmstudio"`) || !strings.Contains(cfgRec.Body.String(), `127.0.0.1:1234/v1`) {
 		t.Fatalf("lmstudio preset missing from /hub/v1/config: %s", cfgRec.Body)
 	}
+	// The Backends page builds its vLLM and SGLang cards from these.
+	for _, want := range []string{
+		`"id":"vllm","category":"local","kind":"openai","brand":"vllm"`, `127.0.0.1:8000/v1`,
+		`"id":"sglang","category":"local","kind":"openai","brand":"sglang"`, `127.0.0.1:30000/v1`,
+	} {
+		if !strings.Contains(cfgRec.Body.String(), want) {
+			t.Errorf("/hub/v1/config has no %s", want)
+		}
+	}
 
 	// 2. Env check never leaks secret value.
 	t.Setenv("TEST_MUX_SECRET_VAR", "super-secret-value-123")
@@ -184,6 +196,7 @@ func TestGatewayProtocolsCORSStreamingEnvCheckAndMaintenance(t *testing.T) {
 
 	// CORS preflight works live.
 	req := httptest.NewRequest(http.MethodOptions, "/v1/models", nil)
+	req.Host = hubHost
 	req.RemoteAddr = loopbackAddr
 	req.Header.Set("Origin", "https://app.example.com")
 	w := httptest.NewRecorder()

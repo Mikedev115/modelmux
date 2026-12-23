@@ -66,6 +66,7 @@ func openEvents(t *testing.T, s *Server, token string) (*lockedRecorder, context
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/hub/v1/events", nil).WithContext(ctx)
+	req.Host = hubHost
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

@@ -15,6 +15,7 @@ import {
 } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
 import { brandTile, icon, inferBrand, svgEl } from '/ui/icons.js';
+import { backendOnline } from '/ui/status.js';
 import { saveGatewayFormat } from '/ui/views/connect.js';
 
 let keyRevealed = false;
@@ -131,7 +132,7 @@ export function render(root, state) {
   const models = d.models || [];
   const loadedCount = models.filter((m) => m.loaded).length;
   const backends = d.backends || [];
-  const activeBackends = backends.filter((b) => modelsOn(d, b.name).length > 0).length;
+  const activeBackends = backends.filter(backendOnline).length;
   const routes = d.routes || [];
   const paused = Boolean(d.paused);
   const admin = d.admin === true;
@@ -368,10 +369,10 @@ export function render(root, state) {
   } else {
     backends.forEach((b, idx) => {
       const bModels = modelsOn(d, b.name);
-      const isOnline = bModels.length > 0;
+      const isOnline = backendOnline(b);
       const kind = backendKind(b.name);
       const brand = inferBrand(b.name, kind, b.remote);
-      const sampleModel = bModels[0] ? bModels[0].id : t('ov_provider_empty');
+      const sampleModel = bModels[0] ? bModels[0].id : (isOnline ? t('ov_provider_empty') : t('b_status_offline'));
       const card = el('div', {
         class: 'provider-card',
         tabindex: '0',
@@ -389,7 +390,7 @@ export function render(root, state) {
           el('div', { class: 'node-body' },
             el('div', { class: 'bar-head' },
               el('span', { class: 'node-title', text: b.name }),
-              el('span', { class: 'dot' + (isOnline ? ' ok' : '') })),
+              el('span', { class: 'dot' + (isOnline ? ' ok' : ' bad') })),
             el('div', { class: 'node-meta' },
               el('span', {
                 class: 'node-badge' + (idx === 0 ? ' primary' : ''),

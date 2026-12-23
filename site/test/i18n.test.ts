@@ -44,15 +44,16 @@ describe("dictionaries", () => {
     }
   });
 
-  it("give the landing its six feature cards, three quickstart steps and four limits", () => {
+  it("give the landing its six feature cards, three install cards, three quickstart steps and four limits", () => {
     for (const lang of LANGS) {
       const t: Dict = dict(lang);
       expect(t.landing.features.items).toHaveLength(6);
+      expect(t.landing.install.systems).toHaveLength(3);
       expect(t.landing.quickstart.steps).toHaveLength(3);
       expect(t.landing.limits.items).toHaveLength(4);
-      expect(Object.keys(t.landing.docsCards.items).sort()).toEqual(["agents", "cli", "overview", "security"]);
-      expect(Object.keys(t.docsUi.pages).sort()).toEqual(["agents", "cli", "overview", "security"]);
-      expect(Object.keys(t.meta.docs).sort()).toEqual(["agents", "cli", "overview", "security"]);
+      expect(Object.keys(t.landing.docsCards.items).sort()).toEqual(["agents", "cli", "install", "overview", "security"]);
+      expect(Object.keys(t.docsUi.pages).sort()).toEqual(["agents", "cli", "install", "overview", "security"]);
+      expect(Object.keys(t.meta.docs).sort()).toEqual(["agents", "cli", "install", "overview", "security"]);
     }
   });
 

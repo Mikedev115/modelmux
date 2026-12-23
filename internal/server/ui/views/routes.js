@@ -3,6 +3,7 @@ import {
   copyText,
   el,
   navigate,
+  setKey,
   skeleton,
   state as hub,
   toast,
@@ -18,9 +19,17 @@ let genName = '';
 let genScopeLocal = true;
 let genScopeRemote = false;
 let genScopeAdmin = false;
+// The key being created has to be an admin key: without one the hub refuses to
+// start asking for keys, because nobody could manage it afterwards.
+let genNeedsAdmin = false;
 let genScopeExtra = '';
 let genRPM = '';
 let genDaily = '';
+let genTPM = '';
+let genDailyTokens = '';
+let genMonthlyUSD = '';
+let genEditName = '';
+let genEditBase = null;
 let genStatus = '';
 let genBad = false;
 
@@ -154,32 +163,90 @@ function buildExportSnippet(tab, origin, model, apiKey) {
   }
 }
 
-function openGenerateDialog() {
+function closeGenerateDialog() {
+  genOpen = false;
+  genEditName = '';
+  genEditBase = null;
+  redraw();
+}
+
+// firstKey says the next key turns authentication on: the hub is open, has not
+// been told to stay open, and holds no admin key yet.
+function firstKey() {
+  const c = cfg.data;
+  if (!c || c.auth_mode || !hub.data || hub.data.auth_mode !== 'none') return false;
+  return !hasAdminKey(c.keys);
+}
+
+function hasAdminKey(keys) {
+  return (keys || []).some((k) => !k.revoked && Array.isArray(k.scope) && k.scope.includes('admin'));
+}
+
+function openGenerateDialog(needsAdmin) {
+  // Also an onclick handler, which passes its event.
+  genNeedsAdmin = needsAdmin === true || firstKey();
   genOpen = true;
+  genEditName = '';
+  genEditBase = null;
   genName = '';
   genScopeLocal = true;
   genScopeRemote = false;
-  genScopeAdmin = false;
+  genScopeAdmin = genNeedsAdmin;
   genScopeExtra = '';
   genRPM = '';
   genDaily = '';
+  genTPM = '';
+  genDailyTokens = '';
+  genMonthlyUSD = '';
   genStatus = '';
   genBad = false;
   redraw();
 }
 
+function openEditDialog(k) {
+  const name = String(k && k.name ? k.name : '');
+  if (!name) return;
+  genOpen = true;
+  genNeedsAdmin = false;
+  genEditName = name;
+  genEditBase = k;
+  genName = name;
+  const scope = Array.isArray(k.scope) ? k.scope : [];
+  genScopeLocal = scope.includes('local');
+  genScopeRemote = scope.includes('remote');
+  genScopeAdmin = scope.includes('admin');
+  genScopeExtra = scope.filter((s) => s !== 'local' && s !== 'remote' && s !== 'admin').join(', ');
+  genRPM = String(k.rpm || 0);
+  genDaily = String(k.daily_requests || 0);
+  genTPM = String(k.tpm || 0);
+  genDailyTokens = String(k.daily_tokens || 0);
+  genMonthlyUSD = k.monthly_usd ? String(k.monthly_usd) : '0';
+  genStatus = '';
+  genBad = false;
+  redraw();
+}
+
+function fmtLimitCount(n) {
+  const v = Number(n || 0);
+  if (v >= 1e9) return String(Number((v / 1e9).toFixed(2))) + 'B';
+  if (v >= 1e6) return String(Number((v / 1e6).toFixed(2))) + 'M';
+  if (v >= 1e3) return String(Number((v / 1e3).toFixed(2))) + 'k';
+  return String(v);
+}
+
+function fmtMonthlyUSD(n) {
+  return '$' + Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
 function buildGenerateModal() {
+  const editing = Boolean(genEditName);
   const dlg = el('dialog', { class: 'modal gen-key-modal', 'aria-labelledby': 'gen-key-title' });
   dlg.addEventListener('cancel', (ev) => {
     ev.preventDefault();
-    genOpen = false;
-    redraw();
+    closeGenerateDialog();
   });
   dlg.addEventListener('click', (ev) => {
-    if (ev.target === dlg) {
-      genOpen = false;
-      redraw();
-    }
+    if (ev.target === dlg) closeGenerateDialog();
   });
 
   const nameInput = el('input', {
@@ -189,13 +256,15 @@ function buildGenerateModal() {
     placeholder: t('gw_key_name_ph'),
     autocomplete: 'off',
     spellcheck: 'false',
+    disabled: editing,
     'data-field': 'name',
   });
   nameInput.addEventListener('input', () => { genName = nameInput.value; });
 
-  const mkCheck = (checked, label, onChange) => {
+  const mkCheck = (checked, label, disabled, onChange) => {
     const cb = el('input', { type: 'checkbox' });
     cb.checked = checked;
+    cb.disabled = disabled;
     cb.addEventListener('change', () => onChange(cb.checked));
     return el('label', { class: 'field check' }, cb, el('span', { text: label }));
   };
@@ -207,6 +276,7 @@ function buildGenerateModal() {
     placeholder: 'model:qwen*',
     autocomplete: 'off',
     spellcheck: 'false',
+    disabled: editing,
     'data-field': 'scope',
   });
   extraInput.addEventListener('input', () => { genScopeExtra = extraInput.value; });
@@ -229,47 +299,132 @@ function buildGenerateModal() {
   });
   dailyInput.addEventListener('input', () => { genDaily = dailyInput.value; });
 
-  const statusNode = el('p', { class: 'status' + (genBad ? ' bad' : ''), role: 'status', text: genStatus, hidden: !genStatus });
+  const tpmInput = el('input', {
+    type: 'number',
+    min: '0',
+    step: '1',
+    value: genTPM,
+    placeholder: '0',
+    'data-field': 'tpm',
+  });
+  tpmInput.addEventListener('input', () => { genTPM = tpmInput.value; });
 
-  const createBtn = el('button', { type: 'button', class: 'primary', text: t('gw_key_create_btn') });
+  const dailyTokensInput = el('input', {
+    type: 'number',
+    min: '0',
+    step: '1',
+    value: genDailyTokens,
+    placeholder: '0',
+    'data-field': 'daily_tokens',
+  });
+  dailyTokensInput.addEventListener('input', () => { genDailyTokens = dailyTokensInput.value; });
+
+  const monthlyInput = el('input', {
+    type: 'number',
+    min: '0',
+    step: '0.01',
+    value: genMonthlyUSD,
+    placeholder: '0',
+    'data-field': 'monthly_usd',
+  });
+  monthlyInput.addEventListener('input', () => { genMonthlyUSD = monthlyInput.value; });
+
+  const statusNode = el('p', { class: 'status' + (genBad ? ' bad' : ''), role: 'status', text: genStatus, hidden: !genStatus });
+  const showGenError = (msg) => {
+    genStatus = msg;
+    genBad = true;
+    statusNode.textContent = msg;
+    statusNode.className = 'status bad';
+    statusNode.hidden = false;
+  };
+  const parseCount = (raw, label) => {
+    const s = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (s === '') return { value: 0 };
+    if (!/^\d+$/.test(s)) return { error: t('s_invalid_int', label) };
+    const n = Number(s);
+    if (!Number.isSafeInteger(n)) return { error: t('s_invalid_int', label) };
+    return { value: n };
+  };
+  const parseMoney = (raw, label) => {
+    const s = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (s === '') return { value: 0 };
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) return { error: t('s_invalid_number', label) };
+    return { value: n };
+  };
+
+  const createBtn = el('button', { type: 'button', class: 'primary', text: editing ? t('s_save') : t('gw_key_create_btn') });
   createBtn.addEventListener('click', async () => {
     const name = genName.trim();
     if (!name) {
-      genStatus = t('s_need_name');
-      genBad = true;
-      statusNode.textContent = genStatus;
-      statusNode.className = 'status bad';
-      statusNode.hidden = false;
+      showGenError(t('s_need_name'));
       return;
     }
-    const scope = [];
-    if (genScopeLocal) scope.push('local');
-    if (genScopeRemote) scope.push('remote');
-    if (genScopeAdmin) scope.push('admin');
-    for (const part of genScopeExtra.split(/[\n,]/)) {
-      const trimmed = part.trim();
-      if (trimmed && !scope.includes(trimmed)) scope.push(trimmed);
-    }
+    const rpm = parseCount(genRPM, t('s_rpm'));
+    if (rpm.error) { showGenError(rpm.error); return; }
+    const daily = parseCount(genDaily, t('s_daily_requests'));
+    if (daily.error) { showGenError(daily.error); return; }
+    const tpm = parseCount(genTPM, t('gw_key_tpm'));
+    if (tpm.error) { showGenError(tpm.error); return; }
+    const dailyTokens = parseCount(genDailyTokens, t('gw_key_daily_tokens'));
+    if (dailyTokens.error) { showGenError(dailyTokens.error); return; }
+    const monthly = parseMoney(genMonthlyUSD, t('gw_key_monthly_usd'));
+    if (monthly.error) { showGenError(monthly.error); return; }
 
     createBtn.disabled = true;
     try {
+      if (editing) {
+        const payload = Object.assign({}, genEditBase || {}, {
+          name: genEditName,
+          rpm: rpm.value,
+          daily_requests: daily.value,
+          tpm: tpm.value,
+          daily_tokens: dailyTokens.value,
+          monthly_usd: monthly.value,
+        });
+        const res = await api('/hub/v1/keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await readJSON(res);
+        if (!res.ok) {
+          showGenError(reason(data, res.status));
+          return;
+        }
+        const msg = data && data.restart_required ? t('s_saved_restart', genEditName) : t('s_saved_live', genEditName);
+        if (data && data.restart_required) notice = { text: msg, bad: false };
+        toast(msg, 'ok');
+        genOpen = false;
+        genEditName = '';
+        genEditBase = null;
+        await refreshAll();
+        return;
+      }
+      const scope = [];
+      if (genScopeLocal) scope.push('local');
+      if (genScopeRemote) scope.push('remote');
+      if (genScopeAdmin) scope.push('admin');
+      for (const part of genScopeExtra.split(/[\n,]/)) {
+        const trimmed = part.trim();
+        if (trimmed && !scope.includes(trimmed)) scope.push(trimmed);
+      }
       const res = await api('/hub/v1/keys/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name,
           scope,
-          rpm: Math.max(0, Math.floor(Number(genRPM) || 0)),
-          daily_requests: Math.max(0, Math.floor(Number(genDaily) || 0)),
+          rpm: rpm.value,
+          daily_requests: daily.value,
+          tpm: tpm.value,
+          daily_tokens: dailyTokens.value,
+          monthly_usd: monthly.value,
         }),
       });
       const data = await readJSON(res);
       if (!res.ok) {
-        genStatus = reason(data, res.status);
-        genBad = true;
-        statusNode.textContent = genStatus;
-        statusNode.className = 'status bad';
-        statusNode.hidden = false;
+        showGenError(reason(data, res.status));
         return;
       }
       if (data && data.key) {
@@ -279,16 +434,18 @@ function buildGenerateModal() {
           prefix: (data.record && data.record.key_prefix) || '',
         };
         sessionKeys.set(name, data.key);
+        // The hub may have started asking for a key with this very answer;
+        // without signing in, the page is refused before it can show the key.
+        if (genScopeAdmin && !hub.key) {
+          setKey(data.key);
+          notice = { text: t('gw_first_key_signed_in', name), bad: false };
+        }
       }
       genOpen = false;
       toast(t('gw_key_generated_toast', name), 'ok');
       await refreshAll();
     } catch (err) {
-      genStatus = t('s_local_fail') + err.message;
-      genBad = true;
-      statusNode.textContent = genStatus;
-      statusNode.className = 'status bad';
-      statusNode.hidden = false;
+      showGenError(t('s_local_fail') + err.message);
     } finally {
       createBtn.disabled = false;
     }
@@ -296,35 +453,36 @@ function buildGenerateModal() {
 
   dlg.append(
     el('div', { class: 'modal-head' },
-      el('strong', { id: 'gen-key-title', text: t('gw_key_gen_title') }),
+      el('strong', { id: 'gen-key-title', text: editing ? t('gw_edit_key_title') : t('gw_key_gen_title') }),
       el('button', {
         type: 'button',
         class: 'icon-btn',
         'aria-label': t('close'),
-        onclick: () => {
-          genOpen = false;
-          redraw();
-        },
+        onclick: closeGenerateDialog,
       }, icon('close', 'ico-sm'))),
     el('div', { class: 'modal-body' },
-      el('p', { class: 'form-note', text: t('gw_key_gen_note') }),
+      editing ? null : el('p', { class: 'form-note', text: t('gw_key_gen_note') }),
+      genNeedsAdmin ? el('p', { class: 'form-note', text: t('gw_first_key_note') }) : null,
       el('div', { class: 'form-grid' },
         el('label', { class: 'field wide' }, el('span', { text: t('s_name') }), nameInput),
         el('div', { class: 'field wide' },
           el('span', { text: t('s_scope_label') }),
           el('div', { class: 'model-checks' },
-            mkCheck(genScopeLocal, t('gw_scope_local'), (v) => { genScopeLocal = v; }),
-            mkCheck(genScopeRemote, t('gw_scope_remote'), (v) => { genScopeRemote = v; }),
-            mkCheck(genScopeAdmin, t('gw_scope_admin'), (v) => { genScopeAdmin = v; }))),
+            mkCheck(genScopeLocal, t('gw_scope_local'), editing, (v) => { genScopeLocal = v; }),
+            mkCheck(genScopeRemote, t('gw_scope_remote'), editing, (v) => { genScopeRemote = v; }),
+            mkCheck(genScopeAdmin, t('gw_scope_admin'), editing || genNeedsAdmin, (v) => { genScopeAdmin = v; }))),
         el('label', { class: 'field wide' },
           el('span', { text: t('gw_scope_extra_label') }),
           extraInput,
           el('small', { class: 'field-hint', text: t('gw_scope_extra_hint') })),
         el('label', { class: 'field' }, el('span', { text: t('s_rpm') }), rpmInput),
-        el('label', { class: 'field' }, el('span', { text: t('s_daily_requests') }), dailyInput)),
+        el('label', { class: 'field' }, el('span', { text: t('s_daily_requests') }), dailyInput),
+        el('label', { class: 'field' }, el('span', { text: t('gw_key_tpm') }), tpmInput),
+        el('label', { class: 'field' }, el('span', { text: t('gw_key_daily_tokens') }), dailyTokensInput),
+        el('label', { class: 'field' }, el('span', { text: t('gw_key_monthly_usd') }), monthlyInput)),
       statusNode),
     el('div', { class: 'modal-foot' },
-      el('button', { type: 'button', class: 'ghost', text: t('s_cancel'), onclick: () => { genOpen = false; redraw(); } }),
+      el('button', { type: 'button', class: 'ghost', text: t('s_cancel'), onclick: closeGenerateDialog }),
       createBtn));
 
   return dlg;
@@ -416,8 +574,16 @@ export function render(root, state) {
       });
       const data = await readJSON(res);
       if (!res.ok) {
+        if (data && data.error && data.error.code === 'no_admin_key') {
+          toast(t('gw_need_admin_first'), 'bad');
+          openGenerateDialog(true);
+          return;
+        }
         toast(reason(data, res.status), 'bad');
         return;
+      }
+      if (data && data.restart_required) {
+        notice = { text: t('s_saved_restart', 'auth_mode'), bad: false };
       }
       toast(t('gw_auth_saved', mode === 'none' ? t('gw_auth_none_title') : t('gw_auth_key_title')), 'ok');
       await refreshAll();
@@ -559,6 +725,12 @@ export function render(root, state) {
       const scope = Array.isArray(k.scope) && k.scope.length ? k.scope : ['local'];
       const fullKey = sessionKeys.get(name) || '';
 
+      const editBtn = el('button', {
+        type: 'button',
+        class: 'ghost sm',
+        onclick: () => openEditDialog(k),
+      }, icon('edit', 'ico-xs'), el('span', { text: t('gw_edit_limits') }));
+
       const copyBtn = el('button', {
         type: 'button',
         class: 'ghost sm',
@@ -631,14 +803,17 @@ export function render(root, state) {
             el('strong', { class: 'mono', text: name })),
           el('div', { class: 'chips key-scope-chips' },
             ...scope.map((sc) => el('span', { class: 'chip info', text: sc })),
-            k.rpm > 0 ? el('span', { class: 'chip', text: k.rpm + ' RPM' }) : null)),
+            k.rpm > 0 ? el('span', { class: 'chip', text: k.rpm + ' RPM' }) : null,
+            k.tpm > 0 ? el('span', { class: 'chip', text: fmtLimitCount(k.tpm) + ' TPM' }) : null,
+            k.daily_tokens > 0 ? el('span', { class: 'chip', text: fmtLimitCount(k.daily_tokens) + ' tok/day' }) : null,
+            k.monthly_usd > 0 ? el('span', { class: 'chip', text: fmtMonthlyUSD(k.monthly_usd) + '/mo' }) : null)),
         el('td', { class: 'mono', 'data-field': 'key_prefix' },
           el('span', { text: masked, 'data-field': 'token_hash' })),
         el('td', {},
           el('span', { class: 'chip ' + (isRevoked ? 'bad' : 'ok'), text: isRevoked ? t('gw_status_revoked') : t('gw_status_active') })),
         el('td', { class: 'mono dim', 'data-field': 'created_at', text: fmtDate(k.created_at) }),
         el('td', {},
-          el('div', { class: 'table-actions' }, copyBtn, revokeBtn, delBtn))));
+          el('div', { class: 'table-actions' }, editBtn, copyBtn, revokeBtn, delBtn))));
     }
 
     keysSection.append(el('div', { class: 'card table-card' },

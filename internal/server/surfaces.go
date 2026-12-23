@@ -22,11 +22,12 @@ import (
 // speak, and a translated guess would answer a different question than the one
 // asked.
 func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	w = withOverhead(w, started)
 	if cfg := s.configSnap(); cfg != nil && !cfg.OpenAIEnabled() {
 		writeError(w, http.StatusForbidden, "invalid_request_error", "protocol_disabled", "OpenAI-compatible API endpoint is disabled in gateway settings")
 		return
 	}
-	started := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -70,8 +71,32 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		keyName = e.k.Name
 	}
 	inflightID := ""
+	var usage tokenUsage
 	audit := func(status int) {
+		usage.normalize()
+		s.observeAnswered(chosen.id, status, started)
 		s.metrics.request(req.Model, status)
+		if usage.Total > 0 {
+			s.modelLimits.recordTokens(chosen.id, usage.Total)
+			if req.Model != chosen.id {
+				s.modelLimits.recordTokens(req.Model, usage.Total)
+			}
+			s.recordKeyTokens(r, usage.Total)
+		}
+		s.analytics.record(usageEvent{
+			Key:      keyName,
+			Model:    req.Model,
+			Target:   chosen.id,
+			Backend:  chosen.b.Name(),
+			Protocol: "responses",
+			Status:   status,
+			MS:       time.Since(started).Milliseconds(),
+			Input:    usage.Input,
+			Output:   usage.Output,
+			Total:    usage.Total,
+			CostUSD:  s.costFor(s.configSnap(), chosen.id, req.Model, usage.Input, usage.Output),
+			Rejected: status == http.StatusTooManyRequests,
+		})
 		slog.Info("request", "key", keyName, "model", req.Model, "inflight", inflightID, "served_as", chosen.id, "backend", chosen.b.Name(), "status", status, "ms", time.Since(started).Milliseconds(), "req_bytes", len(body))
 	}
 	poster, ok := chosen.b.(backend.PathPoster)
@@ -100,6 +125,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	id, ctx2, done := s.inflight.track(r.Context(), chosen.id)
 	inflightID = id
 	defer done()
+	markOverhead(w, started)
 	resp, err := poster.PostPath(ctx2, chosen.id, "/v1/responses", payload)
 	if err != nil {
 		switch {
@@ -119,7 +145,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 
-	audit(resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		audit(resp.StatusCode)
+	}
 
 	ct := sanitizeHeader(resp.Header.Get("Content-Type"))
 	if ct == "" {
@@ -133,10 +161,18 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	// answered with events anyway: holding events until the end would turn a
 	// stream into one slow response.
 	if req.Stream || strings.HasPrefix(ct, "text/event-stream") {
-		streamThrough(w, resp.Body)
+		sniffer := newSSEUsageSniffer(resp.Body)
+		streamThrough(w, sniffer)
+		usage = sniffer.usage
+		if resp.StatusCode == http.StatusOK {
+			audit(http.StatusOK)
+		}
 		return
 	}
-	s.forward(w, resp.Body)
+	usage = s.forwardUsage(w, resp.Body)
+	if resp.StatusCode == http.StatusOK {
+		audit(http.StatusOK)
+	}
 }
 
 // candidatesError answers a failed chatCandidates with the messages the chat

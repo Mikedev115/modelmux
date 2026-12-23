@@ -47,6 +47,17 @@ const logDraft = {
   bad: false,
 };
 
+const ragDraft = {
+  dir: '',
+  default_embedding_model: '',
+  chunk_chars: '',
+  chunk_overlap_chars: '',
+  max_file_bytes: '',
+  dirty: false,
+  status: '',
+  bad: false,
+};
+
 const routeDraft = {
   open: false, editing: false, originalModel: '',
   model: '', chain: '', onStart: false, onHttp: false, onEmpty: false,
@@ -240,6 +251,15 @@ function syncDrafts(force) {
     logDraft.track_usage = lg.track_usage !== false;
     logDraft.retention_days = String(lg.retention_days !== undefined ? lg.retention_days : 30);
     logDraft.dirty = false;
+  }
+  if (!ragDraft.dirty || force) {
+    const rag = cfg.data.rag || {};
+    ragDraft.dir = rag.dir || '';
+    ragDraft.default_embedding_model = rag.default_embedding_model || '';
+    ragDraft.chunk_chars = rag.chunk_chars !== undefined && rag.chunk_chars !== null ? String(rag.chunk_chars) : '';
+    ragDraft.chunk_overlap_chars = rag.chunk_overlap_chars !== undefined && rag.chunk_overlap_chars !== null ? String(rag.chunk_overlap_chars) : '';
+    ragDraft.max_file_bytes = rag.max_file_bytes !== undefined && rag.max_file_bytes !== null ? String(rag.max_file_bytes) : '';
+    ragDraft.dirty = false;
   }
 }
 
@@ -780,6 +800,9 @@ function renderSelectorsSubpanel(parent) {
     const strategyInput = selectLine(selectorDraft.strategy, [
       ['pin', t('s_strategy_pin')],
       ['warm', t('s_strategy_warm')],
+      ['least_busy', t('s_strategy_least_busy')],
+      ['latency', t('s_strategy_latency')],
+      ['round_robin', t('s_strategy_round_robin')],
     ], (v) => { selectorDraft.strategy = v; }, { 'data-field': 'strategy' });
     const targetsInput = textArea(selectorDraft.targets, (v) => { selectorDraft.targets = v; }, {
       rows: '2',
@@ -800,7 +823,7 @@ function renderSelectorsSubpanel(parent) {
     wrap.append(el('div', { class: 'well spaced-sm' },
       el('div', { class: 'form-grid' },
         field(t('s_name'), nameInput),
-        field(t('s_strategy'), strategyInput),
+        field(t('s_strategy'), strategyInput, t('s_strategy_help')),
         field(t('s_select_targets'), targetsInput, null, true)),
       el('div', { class: 'form-actions' },
         saveBtn,
@@ -962,6 +985,67 @@ function renderEnvKeysSubpanel(parent) {
     el('div', { class: 'form-actions' }, limSaveBtn));
 
   parent.append(keyPanel, limitsCard);
+}
+
+// ---- 3b. Knowledge (RAG) -------------------------------------------------
+
+function renderRagSection(root) {
+  const section = el('section', { class: 'settings-section' });
+  section.append(sectionHead('s_rag_title', 's_rag_hint', null));
+
+  const dirInput = inputLine(ragDraft.dir, (v) => {
+    ragDraft.dir = v;
+    ragDraft.dirty = true;
+  }, { class: 'mono', placeholder: 'rag', 'data-field': 'dir' });
+
+  const modelInput = inputLine(ragDraft.default_embedding_model, (v) => {
+    ragDraft.default_embedding_model = v;
+    ragDraft.dirty = true;
+  }, { class: 'mono', placeholder: 'nomic-embed-text', 'data-field': 'default_embedding_model' });
+
+  const chunkInput = inputLine(ragDraft.chunk_chars, (v) => {
+    ragDraft.chunk_chars = v;
+    ragDraft.dirty = true;
+  }, { type: 'number', min: '128', max: '32000', placeholder: '2000', 'data-field': 'chunk_chars' });
+
+  const overlapInput = inputLine(ragDraft.chunk_overlap_chars, (v) => {
+    ragDraft.chunk_overlap_chars = v;
+    ragDraft.dirty = true;
+  }, { type: 'number', min: '0', placeholder: '200', 'data-field': 'chunk_overlap_chars' });
+
+  const maxBytesInput = inputLine(ragDraft.max_file_bytes, (v) => {
+    ragDraft.max_file_bytes = v;
+    ragDraft.dirty = true;
+  }, { type: 'number', min: '1024', placeholder: '10485760', 'data-field': 'max_file_bytes' });
+
+  const status = el('p', { class: 'status', role: 'status', hidden: !ragDraft.status });
+  if (ragDraft.status) setStatus(status, ragDraft.status, ragDraft.bad);
+
+  const saveBtn = el('button', { type: 'button', class: 'primary', text: t('s_save') });
+  saveBtn.addEventListener('click', () => {
+    const payload = {
+      rag: {
+        dir: ragDraft.dir.trim(),
+        default_embedding_model: ragDraft.default_embedding_model.trim(),
+        chunk_chars: Math.max(0, Math.floor(Number(ragDraft.chunk_chars) || 0)),
+        chunk_overlap_chars: Math.max(0, Math.floor(Number(ragDraft.chunk_overlap_chars) || 0)),
+        max_file_bytes: Math.max(0, Math.floor(Number(ragDraft.max_file_bytes) || 0)),
+      },
+    };
+    postLive(saveBtn, status, ragDraft, '/hub/v1/gateway', payload, t('s_rag_title'), () => {});
+  });
+
+  section.append(el('div', { class: 'card settings-card', 'data-field': 'rag' },
+    el('div', { class: 'form-grid' },
+      field(t('s_rag_dir'), dirInput, null, true),
+      field(t('s_rag_embedding_model'), modelInput),
+      field(t('s_rag_chunk_chars'), chunkInput),
+      field(t('s_rag_chunk_overlap'), overlapInput),
+      field(t('s_rag_max_file_bytes'), maxBytesInput)),
+    el('div', { class: 'form-actions' }, saveBtn),
+    status));
+
+  root.append(section);
 }
 
 // ---- 4. Logging & Telemetry ----------------------------------------------
@@ -1205,6 +1289,7 @@ export function render(root, pageState) {
   renderProtocolSection(root);
   renderNetworkSection(root);
   renderGatewaySection(root);
+  renderRagSection(root);
   renderLoggingSection(root);
   renderMaintenanceSection(root);
 

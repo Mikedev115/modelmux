@@ -36,6 +36,9 @@ type ModelInfo struct {
 	// pick a chat model without sending a request and reading the refusal.
 	// An empty list means the backend did not say.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Status is set while a model is on its way in or out, or after a start
+	// that failed. Only a backend that runs its own processes knows it.
+	Status *ModelStatus `json:"status,omitempty"`
 }
 
 // Capabilities a model may report. "vision" rides along with "chat": a
@@ -72,8 +75,8 @@ type Embedder interface {
 
 // Ranker serves /v1/rerank in the shape llama.cpp answers: a Jina request
 // (model, query, documents, top_n) and a Jina answer (results of index and
-// relevance_score). TEI's bare array is not accepted because two shapes on one
-// route make every client guess.
+// relevance_score). A server with another answer, such as SGLang's bare array,
+// is translated in its adapter: two shapes on one route make every client guess.
 type Ranker interface {
 	Rerank(ctx context.Context, id string, body []byte) (*http.Response, error)
 }

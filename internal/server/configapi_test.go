@@ -78,6 +78,7 @@ func doFrom(t *testing.T, s *Server, method, path, token, body, remote string) *
 		r = strings.NewReader(body)
 	}
 	req := httptest.NewRequest(method, path, r)
+	req.Host = hubHost
 	req.RemoteAddr = remote
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -90,6 +91,9 @@ func doFrom(t *testing.T, s *Server, method, path, token, body, remote string) *
 const (
 	remoteAddr   = "192.0.2.1:4000"
 	loopbackAddr = "127.0.0.1:4000"
+	// hubHost is the Host a client on this machine dials; httptest fills in
+	// example.com, which a hub with no keys refuses.
+	hubHost = "127.0.0.1:11435"
 )
 
 func TestConfigPageNeedsAdminScope(t *testing.T) {

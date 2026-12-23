@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -100,6 +101,12 @@ const (
 	// SelectorWarm names the first target already loaded, so a request that
 	// can be answered now is not made to pay for a load.
 	SelectorWarm = "warm"
+	// SelectorLeastBusy names the target with the fewest requests in flight.
+	SelectorLeastBusy = "least_busy"
+	// SelectorLatency names the target with the lowest recent latency.
+	SelectorLatency = "latency"
+	// SelectorRoundRobin rotates through targets in the order written.
+	SelectorRoundRobin = "round_robin"
 )
 
 // Gateway API export profiles: every provider in the hub stays pooled together
@@ -151,14 +158,30 @@ type ModelLimit struct {
 	DailyTokens int `json:"daily_tokens,omitempty"`
 }
 
+// ModelPricing declares what a model costs per million tokens, in USD.
+type ModelPricing struct {
+	InputPerMtok  float64 `json:"input_per_mtok,omitempty"`
+	OutputPerMtok float64 `json:"output_per_mtok,omitempty"`
+}
+
+// ModelCache sets the response cache kept for one model. A non-nil Cache is
+// what enables the cache, so its defaults are filled rather than cleared.
+type ModelCache struct {
+	TTL        string `json:"ttl,omitempty"`
+	MaxEntries int    `json:"max_entries,omitempty"`
+	MaxBytes   int64  `json:"max_bytes,omitempty"`
+}
+
 // ModelSetting holds live per-model gateway overrides across every backend kind.
 type ModelSetting struct {
-	Enabled     *bool    `json:"enabled,omitempty"`
-	Aliases     []string `json:"aliases,omitempty"`
-	MaxContext  int      `json:"max_context,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	MaxTokens   int      `json:"max_tokens,omitempty"`
-	Priority    int      `json:"priority,omitempty"`
+	Enabled     *bool         `json:"enabled,omitempty"`
+	Aliases     []string      `json:"aliases,omitempty"`
+	MaxContext  int           `json:"max_context,omitempty"`
+	Temperature *float64      `json:"temperature,omitempty"`
+	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Priority    int           `json:"priority,omitempty"`
+	Pricing     *ModelPricing `json:"pricing,omitempty"`
+	Cache       *ModelCache   `json:"cache,omitempty"`
 }
 
 // IsEnabled reports whether the model is active on the gateway (enabled by default).
@@ -173,7 +196,9 @@ func (m ModelSetting) IsEmpty() bool {
 		m.MaxContext == 0 &&
 		m.Temperature == nil &&
 		m.MaxTokens == 0 &&
-		m.Priority == 0
+		m.Priority == 0 &&
+		m.Pricing == nil &&
+		m.Cache == nil
 }
 
 // GatewayConfig holds live request reliability and transport policies.
@@ -241,6 +266,51 @@ func (l *LoggingConfig) TrackUsageEnabled() bool {
 	return l == nil || l.TrackUsage == nil || *l.TrackUsage
 }
 
+// Defaults for the rag section when it or one of its fields is absent.
+const (
+	defaultRagDir               = "rag"
+	defaultRagChunkChars        = 2000
+	defaultRagChunkOverlapChars = 200
+	defaultRagMaxFileBytes      = 10485760
+)
+
+// RagConfig configures retrieval over local documents: where chunks live, how
+// they are cut, and which embedding model indexes them.
+type RagConfig struct {
+	Dir                   string `json:"dir,omitempty"`
+	DefaultEmbeddingModel string `json:"default_embedding_model,omitempty"`
+	ChunkChars            int    `json:"chunk_chars,omitempty"`
+	ChunkOverlapChars     int    `json:"chunk_overlap_chars,omitempty"`
+	MaxFileBytes          int64  `json:"max_file_bytes,omitempty"`
+}
+
+// withDefaults returns r with its zero fields replaced by the RAG defaults.
+func (r RagConfig) withDefaults() RagConfig {
+	if r.Dir == "" {
+		r.Dir = defaultRagDir
+	}
+	if r.ChunkChars == 0 {
+		r.ChunkChars = defaultRagChunkChars
+	}
+	if r.ChunkOverlapChars == 0 {
+		r.ChunkOverlapChars = defaultRagChunkOverlapChars
+	}
+	if r.MaxFileBytes == 0 {
+		r.MaxFileBytes = defaultRagMaxFileBytes
+	}
+	return r
+}
+
+// RagSettings returns the effective RAG configuration, defaulting every unset
+// field. It is a copy, so callers cannot mutate the loaded configuration.
+func (c *Config) RagSettings() RagConfig {
+	var r RagConfig
+	if c != nil && c.Rag != nil {
+		r = *c.Rag
+	}
+	return r.withDefaults()
+}
+
 // Config is the whole hub.json.
 type Config struct {
 	Bind     string `json:"bind"`
@@ -256,11 +326,13 @@ type Config struct {
 	CORSOrigins     []string       `json:"cors_origins,omitempty"`
 	Gateway         *GatewayConfig `json:"gateway,omitempty"`
 	Logging         *LoggingConfig `json:"logging,omitempty"`
-	Ollama          []OllamaSpec   `json:"ollama,omitempty"`
-	LlamaCPP        []LlamaCPPSpec `json:"llamacpp,omitempty"`
-	Nodes           []NodeSpec     `json:"nodes,omitempty"`
-	Routes          []Route        `json:"routes,omitempty"`
-	Keys            []KeySpec      `json:"keys,omitempty"`
+	// Rag configures local document retrieval; absent means the defaults.
+	Rag      *RagConfig     `json:"rag,omitempty"`
+	Ollama   []OllamaSpec   `json:"ollama,omitempty"`
+	LlamaCPP []LlamaCPPSpec `json:"llamacpp,omitempty"`
+	Nodes    []NodeSpec     `json:"nodes,omitempty"`
+	Routes   []Route        `json:"routes,omitempty"`
+	Keys     []KeySpec      `json:"keys,omitempty"`
 	// Selectors are virtual model ids a client may ask for: a name that picks
 	// one of several configured models by a strategy, instead of naming the
 	// model the operator chose for it today.
@@ -314,7 +386,7 @@ type GoogleSpec struct {
 }
 
 // OpenAISpec is a server that speaks the OpenAI API and is already running:
-// Magnitude, LM Studio, vLLM, or an OpenAI-compatible cloud endpoint. The hub
+// vLLM, SGLang, Magnitude, LM Studio, or an OpenAI-compatible cloud endpoint. The hub
 // never starts or unloads it, and reads its models from GET {base_url}/models.
 // BaseURL is the API root including the version, such as
 // "http://127.0.0.1:10100/inference/v1".
@@ -325,6 +397,10 @@ type OpenAISpec struct {
 	Prefix  string   `json:"prefix"`
 	Remote  bool     `json:"remote"`
 	Models  []string `json:"models,omitempty"`
+	// Capabilities is what this server's models do; empty means chat. The
+	// server's model list does not say, so an embedding or rerank server is
+	// declared here.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // KeySpec is one credential a client may present. A key either reads its token
@@ -350,6 +426,14 @@ type KeySpec struct {
 	// DailyRequests caps what this key may send to backends off this
 	// machine in one day; zero is no cap.
 	DailyRequests int `json:"daily_requests"`
+	// TPM caps this key at that many tokens a minute; zero is no cap.
+	TPM int `json:"tpm,omitempty"`
+	// DailyTokens caps this key at that many tokens per local calendar day;
+	// zero is no cap.
+	DailyTokens int `json:"daily_tokens,omitempty"`
+	// MonthlyUSD caps this key at that much spend per calendar month; zero is
+	// no cap.
+	MonthlyUSD float64 `json:"monthly_usd,omitempty"`
 }
 
 // Models is this key's compiled model: grants. It is what the server holds
@@ -840,6 +924,24 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("logging.retention_days must not be negative")
 		}
 	}
+	if c.Rag != nil {
+		*c.Rag = c.Rag.withDefaults()
+		if c.Rag.ChunkChars < 128 || c.Rag.ChunkChars > 32000 {
+			return fmt.Errorf("rag.chunk_chars must be between 128 and 32000")
+		}
+		if c.Rag.ChunkOverlapChars < 0 {
+			return fmt.Errorf("rag.chunk_overlap_chars must not be negative")
+		}
+		if c.Rag.ChunkOverlapChars >= c.Rag.ChunkChars {
+			return fmt.Errorf("rag.chunk_overlap_chars must be less than chunk_chars")
+		}
+		if c.Rag.MaxFileBytes < 1024 || c.Rag.MaxFileBytes > 64*1024*1024 {
+			return fmt.Errorf("rag.max_file_bytes must be between 1024 and 67108864")
+		}
+		if c.Rag.DefaultEmbeddingModel != "" && !ValidModelID(c.Rag.DefaultEmbeddingModel) {
+			return fmt.Errorf("rag.default_embedding_model %q is not a model id", c.Rag.DefaultEmbeddingModel)
+		}
+	}
 	for model, lim := range c.ModelLimits {
 		if !ValidModelID(model) {
 			return fmt.Errorf("model_limits %q: not a model id", model)
@@ -1052,15 +1154,8 @@ func (c *Config) Normalize() error {
 					}
 				}
 			}
-			seenCap := map[string]bool{}
-			for _, capability := range m.Capabilities {
-				if !ValidCapability(capability) {
-					return fmt.Errorf("model %q: capability %q must be chat, embedding, rerank or vision", m.ID, capability)
-				}
-				if seenCap[capability] {
-					return fmt.Errorf("model %q: capability %q is listed twice", m.ID, capability)
-				}
-				seenCap[capability] = true
+			if err := checkCapabilities("model", m.ID, m.Capabilities); err != nil {
+				return err
 			}
 			if m.IdleTimeout != "" {
 				if _, err := parseDuration(m.IdleTimeout, 0); err != nil {
@@ -1123,6 +1218,48 @@ func (c *Config) Normalize() error {
 		if ms.MaxTokens < 0 {
 			return fmt.Errorf("model_settings %q: max_tokens must not be negative", model)
 		}
+		if ms.Pricing != nil {
+			if ms.Pricing.InputPerMtok < 0 || ms.Pricing.InputPerMtok > 1_000_000 {
+				return fmt.Errorf("model_settings %q: pricing.input_per_mtok must be between 0 and 1000000", model)
+			}
+			if ms.Pricing.OutputPerMtok < 0 || ms.Pricing.OutputPerMtok > 1_000_000 {
+				return fmt.Errorf("model_settings %q: pricing.output_per_mtok must be between 0 and 1000000", model)
+			}
+			// Both zero declares no price at all; drop the block so an empty
+			// pricing section is not kept alive and mistaken for a real one.
+			if ms.Pricing.InputPerMtok == 0 && ms.Pricing.OutputPerMtok == 0 {
+				ms.Pricing = nil
+			}
+		}
+		if ms.Cache != nil {
+			// Copy before filling so a refused config keeps the pointer it came
+			// with instead of half-defaulted values.
+			cache := *ms.Cache
+			if cache.TTL == "" {
+				cache.TTL = "5m"
+			}
+			if cache.MaxEntries == 0 {
+				cache.MaxEntries = 128
+			}
+			if cache.MaxBytes == 0 {
+				cache.MaxBytes = 8388608
+			}
+			d, err := parseDuration(cache.TTL, 0)
+			if err != nil {
+				return fmt.Errorf("model_settings %q: cache.ttl: %w", model, err)
+			}
+			if d < time.Second || d > 24*time.Hour {
+				return fmt.Errorf("model_settings %q: cache.ttl must be between 1s and 24h", model)
+			}
+			if cache.MaxEntries < 1 || cache.MaxEntries > 10000 {
+				return fmt.Errorf("model_settings %q: cache.max_entries must be between 1 and 10000", model)
+			}
+			if cache.MaxBytes < 1024 || cache.MaxBytes > 1<<30 {
+				return fmt.Errorf("model_settings %q: cache.max_bytes must be between 1024 and 1073741824", model)
+			}
+			ms.Cache = &cache
+		}
+		c.ModelSettings[model] = ms
 		for _, a := range ms.Aliases {
 			if !ValidModelID(a) {
 				return fmt.Errorf("model_settings %q: alias %q is not a model id", model, a)
@@ -1162,26 +1299,44 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("selector %q is also an alias of model %q, so asking for it would be ambiguous", name, model)
 		}
 		switch sel.Strategy {
-		case SelectorPin, SelectorWarm:
+		case SelectorPin, SelectorWarm, SelectorLeastBusy, SelectorLatency, SelectorRoundRobin:
 		case "":
-			return fmt.Errorf("selector %q: strategy is empty; it must be %s or %s", name, SelectorPin, SelectorWarm)
+			return fmt.Errorf("selector %q: strategy is empty; it must be %s, %s, %s, %s, or %s", name, SelectorPin, SelectorWarm, SelectorLeastBusy, SelectorLatency, SelectorRoundRobin)
 		default:
-			return fmt.Errorf("selector %q: strategy %q must be %s or %s", name, sel.Strategy, SelectorPin, SelectorWarm)
+			return fmt.Errorf("selector %q: strategy %q must be %s, %s, %s, %s, or %s", name, sel.Strategy, SelectorPin, SelectorWarm, SelectorLeastBusy, SelectorLatency, SelectorRoundRobin)
 		}
 		if len(sel.Targets) == 0 {
 			return fmt.Errorf("selector %q: targets is empty", name)
 		}
+		var local, remote string
 		for _, target := range sel.Targets {
 			if !ValidModelID(target) {
 				return fmt.Errorf("selector %q: target %q is not a model id", name, target)
 			}
 			if _, ok := ids[target]; ok {
+				local = target
 				continue
 			}
-			if _, ok := aliasOf[target]; ok {
+			if model, ok := aliasOf[target]; ok {
+				if _, ok := ids[model]; ok {
+					local = target
+				}
 				continue
 			}
-			return fmt.Errorf("selector %q: target %q is not a model id or alias this file configures", name, target)
+			isRemote, ok := c.openAITarget(target)
+			if !ok {
+				return fmt.Errorf("selector %q: target %q is not a model id or alias this file configures; an openai entry's model needs that entry's prefix or a place in its models list", name, target)
+			}
+			if isRemote {
+				remote = target
+			} else {
+				local = target
+			}
+		}
+		// A strategy choosing between the two would send a prompt off this
+		// machine because of load, which only a route's on list may allow.
+		if local != "" && remote != "" {
+			return fmt.Errorf("selector %q: target %q is on this machine and %q is remote; use a route with an on list to leave this machine", name, local, remote)
 		}
 	}
 	for i := range c.Nodes {
@@ -1277,6 +1432,9 @@ func (c *Config) Normalize() error {
 			}
 			seenOpenAIModel[m] = true
 		}
+		if err := checkCapabilities("openai", o.Name, o.Capabilities); err != nil {
+			return err
+		}
 	}
 
 	seenKey := map[string]bool{}
@@ -1327,6 +1485,18 @@ func (c *Config) Normalize() error {
 		if k.DailyRequests < 0 {
 			return fmt.Errorf("key %q: daily_requests must not be negative", k.Name)
 		}
+		if k.TPM < 0 {
+			return fmt.Errorf("key %q: tpm must not be negative", k.Name)
+		}
+		if k.DailyTokens < 0 {
+			return fmt.Errorf("key %q: daily_tokens must not be negative", k.Name)
+		}
+		if math.IsNaN(k.MonthlyUSD) || math.IsInf(k.MonthlyUSD, 0) {
+			return fmt.Errorf("key %q: monthly_usd must be finite", k.Name)
+		}
+		if k.MonthlyUSD < 0 {
+			return fmt.Errorf("key %q: monthly_usd must not be negative", k.Name)
+		}
 	}
 
 	if c.BackendCount() == 0 {
@@ -1362,6 +1532,44 @@ func checkProvider(kind, name, keyEnv string, maxTokens int, models []string) er
 		seen[m] = true
 	}
 	return nil
+}
+
+// checkCapabilities refuses a capability the hub does not know or one listed
+// twice, naming the entry that carries it.
+func checkCapabilities(kind, name string, caps []string) error {
+	seen := map[string]bool{}
+	for _, capability := range caps {
+		if !ValidCapability(capability) {
+			return fmt.Errorf("%s %q: capability %q must be chat, embedding, rerank or vision", kind, name, capability)
+		}
+		if seen[capability] {
+			return fmt.Errorf("%s %q: capability %q is listed twice", kind, name, capability)
+		}
+		seen[capability] = true
+	}
+	return nil
+}
+
+// openAITarget reports whether id can belong to an openai entry, and whether
+// that entry is another machine. An entry that lists its models answers for
+// exactly those. One that discovers them is known by its prefix alone, because
+// the file cannot say what the server will list; without a prefix nothing tells
+// its ids from a typo, so it matches none.
+func (c *Config) openAITarget(id string) (remote, ok bool) {
+	for _, o := range c.OpenAI {
+		if len(o.Models) == 0 {
+			if o.Prefix != "" && len(id) > len(o.Prefix) && strings.HasPrefix(id, o.Prefix) {
+				return o.Remote, true
+			}
+			continue
+		}
+		for _, m := range o.Models {
+			if o.Prefix+m == id {
+				return o.Remote, true
+			}
+		}
+	}
+	return false, false
 }
 
 // Warnings lists what will work but that the operator should hear at

@@ -31,6 +31,15 @@ jobs:
         run: go test ./... -race
       - if: matrix.os == 'windows-latest'
         run: go test ./...
+      # The macOS arm64 download is cross-compiled below; this is the one
+      # machine that can start it, built with the same flags.
+      - if: matrix.os == 'macos-latest'
+        env:
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/modelmux" ./cmd/modelmux
+          "$RUNNER_TEMP/modelmux" -version
 
   build:
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
@@ -39,8 +48,10 @@ jobs:
       fail-fast: false
       matrix:
         # runs says the runner can execute the binary it just built: a
-        # linux/arm64 or darwin/amd64 build is cross-compiled on an x86
-        # ubuntu runner, so only its bytes are checked, not its start.
+        # linux/arm64 or darwin build is cross-compiled on an x86 ubuntu
+        # runner, so only its bytes are checked, not its start. macOS runners
+        # are scarce: a second one was twice never handed out, and a release
+        # waits for every job here. Go signs darwin/arm64 ad hoc on any host.
         include:
           - goos: windows
             goarch: amd64
@@ -59,9 +70,9 @@ jobs:
             runs: false
           - goos: darwin
             goarch: arm64
-            runner: macos-latest
+            runner: ubuntu-latest
             ext: ""
-            runs: true
+            runs: false
           - goos: darwin
             goarch: amd64
             runner: ubuntu-latest
@@ -88,6 +99,57 @@ jobs:
           name: modelmux-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/modelmux-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
           if-no-files-found: error
+      # The runner image no longer carries NSIS, and build.ps1 needs makensis.
+      - name: Install NSIS
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco exited $LASTEXITCODE" }
+      - name: Build the Windows installer
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: ./installer/windows/build.ps1 -SkipBuild -Exe dist/modelmux-windows-amd64.exe -OutFile dist/modelmux-setup.exe
+      # Installs for real, the way a user does, then removes it: a broken
+      # installer must stop the release and not reach a machine.
+      - name: Install, run and remove the Windows installer
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        shell: pwsh
+        run: |
+          $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $dir = "$env:LOCALAPPDATA\Programs\modelmux"
+          $p = Start-Process dist/modelmux-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup exited $($p.ExitCode)" }
+          & "$dir\modelmux.exe" version
+          if ($LASTEXITCODE -ne 0) { throw 'the installed program does not run' }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($path -split ';') -notcontains $dir) { throw "not on the user PATH: $path" }
+          if (-not (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\modelmux')) { throw 'no entry in Settings > Apps' }
+          # _?= keeps the uninstaller in this process, so -Wait really waits.
+          Start-Process "$dir\uninstall.exe" -ArgumentList '/S', "_?=$dir" -Wait
+          if (Test-Path "$dir\modelmux.exe") { throw 'the program is still there after uninstall' }
+          $after = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($after -split ';') -contains $dir) { throw "still on the user PATH: $after" }
+          "user PATH before: $before"
+          "user PATH after:  $after"
+      - uses: actions/upload-artifact@v4
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
+        with:
+          name: modelmux-setup
+          path: dist/modelmux-setup.exe
+          if-no-files-found: error
+      - name: Build the Linux installers
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: bash installer/linux/build.sh
+      - name: Install, run and remove the Linux packages
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: bash installer/linux/install-test.sh ubuntu:24.04 debian:12
+      - uses: actions/upload-artifact@v4
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        with:
+          name: modelmux-linux-installer
+          path: dist/linux/*
+          if-no-files-found: error
 
   release:
     name: release
@@ -102,10 +164,12 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum modelmux-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum modelmux-* modelmux_* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot read the repository from git.
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \

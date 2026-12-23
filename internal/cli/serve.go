@@ -83,6 +83,11 @@ func serve(configPath, addr string) error {
 		if _, _, err := net.SplitHostPort(addr); err != nil {
 			return fmt.Errorf("addr %q: %w", addr, err)
 		}
+		if cfg.AuthMode == config.AuthModeNone && !config.IsLoopback(addr) {
+			// The rule Normalize holds bind to; the flag must not be the way
+			// around it.
+			return fmt.Errorf("addr %q is not loopback and auth_mode is \"none\": refusing to serve the network without a key; set auth_mode to \"api_key\"", addr)
+		}
 		listen = addr
 		cfg.Bind = addr
 	}
@@ -129,6 +134,7 @@ func serve(configPath, addr string) error {
 		return fmt.Errorf("listen %s: %w", listen, err)
 	}
 	srv := server.New(backends, token, Version)
+	srv.SetListen(ln.Addr().String())
 	srv.SetRoutes(cfg.Routes)
 	srv.SetKeys(keys)
 	srv.SetConfig(configPath, cfg)

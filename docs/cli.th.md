@@ -63,7 +63,7 @@ bind แบบไวลด์การ์ด (`0.0.0.0`, `::`, `:port`) จะ�
 modelmux [-config hub.json] [-addr host:port] [-version]
 ```
 
-`-addr` แทนที่ `bind` เฉพาะการรันครั้งนี้; ไม่ถูกเขียนลงไฟล์ อาร์กิวเมนต์แบบ positional จะถูกปฏิเสธแทนที่จะถูกละเลย ดังนั้น `modelmux -config hub.json backends list` จึงไม่สามารถแอบเริ่ม hub แทนการแก้ไขไฟล์ได้
+`-addr` แทนที่ `bind` เฉพาะการรันครั้งนี้; ไม่ถูกเขียนลงไฟล์ และที่อยู่ที่ไม่ใช่ loopback จะถูกปฏิเสธเมื่อ `auth_mode` เป็น `none` อาร์กิวเมนต์แบบ positional จะถูกปฏิเสธแทนที่จะถูกละเลย ดังนั้น `modelmux -config hub.json backends list` จึงไม่สามารถแอบเริ่ม hub แทนการแก้ไขไฟล์ได้
 
 ### `modelmux init`
 
@@ -118,6 +118,23 @@ modelmux doctor [-config hub.json] [-probe] [-json]
 - `missing` แสดงรายการ GGUF ที่ตั้งค่าไว้แต่ไม่มีบนดิสก์ `hub.Build` ตัดโมเดลแบบนั้นทิ้งโดยมีแค่บรรทัด log, doctor จึงตรวจไฟล์เอง; พวกมันถูกรายงาน ไม่นับเป็นความล้มเหลว เพราะส่วนที่เหลือของ hub ยังเริ่มได้
 - ถ้าไม่ healthy จะพิมพ์รายงานและออกด้วย exit 1 พร้อม `"code": "unhealthy"`
 
+### `modelmux path`
+
+```
+modelmux path add|remove [folder] [-json]
+```
+
+Windows เท่านั้น: เพิ่มหรือเอาโฟลเดอร์ที่ `modelmux.exe` นี้อยู่ (หรือโฟลเดอร์ที่ระบุ)
+ออกจาก PATH ของ **ผู้ใช้** เขียน `HKCU\Environment\Path` ผ่าน registry ตรง ๆ
+เป็น `REG_EXPAND_SZ` โดยไม่ขยาย `%VARS%` แล้วบอกโปรแกรมที่ทำงานอยู่ว่า
+environment เปลี่ยนแล้ว ไม่ต้องยกระดับสิทธิ์ และไม่แตะ PATH ของเครื่อง ตัวติดตั้ง
+Windows เรียก `path add` หลังคัดลอกไฟล์ และตัวถอนเรียก `path remove` ก่อนลบไฟล์;
+คนที่แตก zip เรียกเองได้ โฟลเดอร์ที่อยู่ใน PATH อยู่แล้วจะถูกย้ายไปไว้ท้ายสุดครั้งเดียว
+ไม่ถูกเพิ่มซ้ำ
+
+บนแพลตฟอร์มอื่นจะออกด้วย exit 1 พร้อมข้อความ: `.deb` ของ Linux วาง
+`modelmux` ไว้ที่ `/usr/bin`
+
 ### `modelmux backends`
 
 ```
@@ -147,11 +164,17 @@ modelmux backends test -f entry.json|-  [-offline] [-url] [-token] [-json]
 
 ```
 modelmux keys list [-config hub.json] [-json]
-modelmux keys add -name N -env ENV [-scope a,b] [-rpm N] [-daily N] [-config hub.json] [-json]
+modelmux keys add -name N -env ENV [-scope a,b] [-rpm N] [-daily N] [-tpm N] [-daily-tokens N] [-monthly-usd X] [-config hub.json] [-json]
 modelmux keys rm -name N [-config hub.json] [-json]
 ```
 
-`-scope` คือรายการคั่นด้วยจุลภาคของ `local`, `remote`, `admin`, ชื่อ backend หรือแพตเทิร์น `model:<glob>` (`*` ภายในหนึ่งส่วนที่คั่นด้วย `/`, `**` ข้ามส่วน); ว่างหมายถึง local อย่างเดียว `-rpm` จำกัด request แชทต่อนาที และ `-daily` จำกัด request ต่อวันไปยัง backend นอกเครื่องนี้; 0 คือไม่จำกัด การเพิ่มชื่อเดิมจะแทนที่คีย์นั้น ซึ่งเป็นวิธีบันทึกการหมุนเวียนคีย์
+`-scope` คือรายการคั่นด้วยจุลภาคของ `local`, `remote`, `admin`, ชื่อ backend หรือแพตเทิร์น `model:<glob>` (`*` ภายในหนึ่งส่วนที่คั่นด้วย `/`, `**` ข้ามส่วน); ว่างหมายถึง local อย่างเดียว `-rpm` จำกัด request แชทต่อนาที, `-daily` จำกัด request ต่อวันไปยัง backend นอกเครื่องนี้, `-tpm` จำกัด token ต่อนาที, `-daily-tokens` จำกัด token ต่อวันปฏิทินตามเวลาท้องถิ่น และ `-monthly-usd` จำกัดค่าใช้จ่าย USD ต่อเดือนปฏิทินตามเวลาท้องถิ่น; 0 คือไม่จำกัดสำหรับแต่ละค่า `-tpm` หรือ `-daily-tokens` ที่เป็นลบ หรือ `-monthly-usd` ที่เป็นลบ/ไม่ใช่จำนวนจำกัด จะถูกปฏิเสธเป็น usage error การเพิ่มชื่อเดิมจะแทนที่คีย์นั้น ซึ่งเป็นวิธีบันทึกการหมุนเวียนคีย์
+
+`keys list` พิมพ์ `tpm=`, `daily_tokens=` และ `monthly_usd=` ต่อจากฟิลด์อื่นเฉพาะเมื่อค่ามากกว่าศูนย์:
+
+```
+capped  env=CAPPED_TOKEN  scope=local  rpm=10  daily=20  tpm=120000  daily_tokens=2500000  monthly_usd=12.5
+```
 
 คีย์ถูกอ่านจาก environment ตอน hub เริ่ม คำสั่งเหล่านี้จึงแก้ไฟล์และรายงาน `restart_required` เมื่อมี hub ตอบอยู่ ค่าของ token ไม่เคยเป็นอาร์กิวเมนต์และไม่เคยลงใน `hub.json`
 
@@ -176,10 +199,10 @@ modelmux status [-config hub.json] [-url url] [-token t] [-json]
 ```
 
 ```json
-{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.4.0"}, "backends": [], "models": []}}
+{"ok": true, "state": {"machine": {"hostname": "desk", "version": "0.5.0"}, "backends": [], "models": []}}
 ```
 
-โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
+โหมดข้อความพิมพ์หนึ่งบรรทัดต่อหนึ่ง backend และต่อหนึ่งโมเดล พร้อม `offline (refused)`, `loading 40%` หรือ `failed (port_busy)` ตามสถานะจริง exit 1 พร้อม `unreachable` เมื่อไม่มีอะไรตอบ
 
 ### `modelmux models`
 
@@ -229,4 +252,4 @@ go vet ./...
 go test ./...
 ```
 
-ไบนารีสำหรับ release ถูกบิลด์สำหรับห้าเป้าหมายโดย `.github/workflows/build.yml` และแนบไปกับแท็ก `v*` พร้อม `SHA256SUMS.txt`
+ไบนารีสำหรับ release ถูกบิลด์สำหรับห้าเป้าหมายโดย `.github/workflows/build.yml` และแนบไปกับแท็ก `v*` พร้อม `SHA256SUMS.txt` รวมทั้งตัวติดตั้งสำหรับ Windows และ Linux — ดู [`docs/install.th.md`](install.th.md)

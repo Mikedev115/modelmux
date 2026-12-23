@@ -10,6 +10,7 @@ import {
 } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
 import { brandTile, icon, inferBrand } from '/ui/icons.js';
+import { backendChip, backendReason } from '/ui/status.js';
 
 const KINDS = ['ollama', 'llamacpp', 'node', 'anthropic', 'google', 'openai'];
 
@@ -27,7 +28,7 @@ const SPEC_FIELDS = {
   node: ['name', 'base_url', 'key_env', 'prefix'],
   anthropic: ['name', 'base_url', 'key_env', 'prefix', 'version', 'max_tokens', 'models'],
   google: ['name', 'base_url', 'key_env', 'prefix', 'max_tokens', 'models'],
-  openai: ['name', 'base_url', 'key_env', 'prefix', 'remote', 'models'],
+  openai: ['name', 'base_url', 'key_env', 'prefix', 'remote', 'models', 'capabilities'],
 };
 
 const SHELVES = [
@@ -65,6 +66,7 @@ const modal = {
   start_timeout: '',
   budget_mb: '',
   concurrency_limit: '',
+  capabilities: '',
   models: [],
   rows: [],
   addingModel: false,
@@ -337,6 +339,7 @@ function resetForm(kind) {
   modal.start_timeout = '';
   modal.budget_mb = '';
   modal.concurrency_limit = '';
+  modal.capabilities = '';
   modal.models = [];
   modal.rows = [];
   modal.addingModel = false;
@@ -419,6 +422,7 @@ function openEdit(kind, spec) {
   modal.start_timeout = spec.start_timeout || '';
   modal.budget_mb = numberText(spec.budget_mb);
   modal.concurrency_limit = numberText(spec.concurrency_limit);
+  modal.capabilities = (spec.capabilities || []).join('\n');
   if (kind === 'llamacpp') {
     modal.rows = (spec.models || []).map((m) => ({
       orig: cloneJSON(m),
@@ -481,6 +485,9 @@ function specFor(kind, forceEmptyModels) {
     spec.remote = modal.remote === true;
     if (!forceEmptyModels && modal.models.length) spec.models = [...modal.models];
     else delete spec.models;
+    const capabilities = listOf(modal.capabilities);
+    if (capabilities.length) spec.capabilities = capabilities;
+    else delete spec.capabilities;
     return { spec };
   }
   if (kind === 'anthropic' || kind === 'google') {
@@ -1043,6 +1050,8 @@ function renderEndpointForm(dlg, repaint) {
         placeholder: t('b_concurrency_ph'),
         'data-field': 'concurrency_limit',
       })));
+    } else {
+      opts.append(field(t('b_capabilities'), textArea(modal.capabilities, (v) => { modal.capabilities = v; }, { rows: '2', placeholder: 'chat', 'data-field': 'capabilities' })));
     }
     dynamicArea.append(opts);
   }
@@ -1475,7 +1484,7 @@ function cardActions(kind, spec, name) {
   return el('div', { class: 'card-actions' }, editBtn, testBtn, delBtn, status);
 }
 
-// ---- Default 3 Local Providers matcher -----------------------------------
+// ---- Default local providers matcher -----------------------------------
 
 function findLocalEntry(entries, slot) {
   if (slot === 'ollama') {
@@ -1486,6 +1495,11 @@ function findLocalEntry(entries, slot) {
       String(e.spec.name || '').toLowerCase().includes('lmstudio')
       || String(e.spec.base_url || '').includes(':1234')
     )) || null;
+  }
+  if (slot === 'vllm' || slot === 'sglang') {
+    // By name only: other servers use port 8000 too often to claim it.
+    return entries.find((e) => e.kind === 'openai' && !e.spec.remote
+      && inferBrand(e.spec.name, 'openai', false) === slot) || null;
   }
   if (slot === 'llamacpp') {
     return entries.find((e) => e.kind === 'llamacpp') || null;
@@ -1556,7 +1570,8 @@ export function render(root, pageState) {
   const liveBackends = d.backends || [];
   const liveByName = new Map(liveBackends.map((b) => [b.name, b]));
 
-  // ---- Section 1: Default 3 Local Providers (Ollama, LM Studio, llama.cpp)
+  // ---- Section 1: Local providers (Ollama, LM Studio, llama.cpp, vLLM, SGLang)
+  const presetURL = (id) => (presetsList().find((p) => p.id === id) || {}).base_url;
   const localSlots = [
     {
       slot: 'ollama',
@@ -1581,6 +1596,22 @@ export function render(root, pageState) {
       desc: t('b_local_llamacpp_desc'),
       defaultURL: defaults().llamacpp_binary || 'llama-server',
       presetId: 'llamacpp',
+    },
+    {
+      slot: 'vllm',
+      brand: 'vllm',
+      title: 'vLLM',
+      desc: t('b_local_vllm_desc'),
+      defaultURL: presetURL('vllm') || '127.0.0.1:8000/v1',
+      presetId: 'vllm',
+    },
+    {
+      slot: 'sglang',
+      brand: 'sglang',
+      title: 'SGLang',
+      desc: t('b_local_sglang_desc'),
+      defaultURL: presetURL('sglang') || '127.0.0.1:30000/v1',
+      presetId: 'sglang',
     },
   ];
 
@@ -1607,14 +1638,11 @@ export function render(root, pageState) {
 
     const live = name ? liveByName.get(name) : null;
     const models = name ? modelsOn(d, name) : [];
-    const online = Boolean(live && models.length > 0);
     const configured = Boolean(entry);
 
     const statusBadge = !configured
       ? el('span', { class: 'chip', text: t('b_status_not_configured') })
-      : (online
-        ? el('span', { class: 'chip ok' }, el('span', { class: 'dot ok' }), el('span', { text: t('b_status_online', String(models.length)) }))
-        : el('span', { class: 'chip bad' }, el('span', { class: 'dot bad' }), el('span', { text: t('b_status_offline') })));
+      : backendChip(live, models.length);
 
     const subText = spec
       ? (spec.base_url || spec.binary || item.defaultURL)
@@ -1628,7 +1656,8 @@ export function render(root, pageState) {
             el('h3', { text: item.title }),
             el('div', { class: 'backend-sub mono', text: subText, title: subText }))),
         statusBadge),
-      el('p', { class: 'backend-desc', text: item.desc }));
+      el('p', { class: 'backend-desc', text: item.desc }),
+      configured ? backendReason(live, kind) : null);
 
     if (live && live.budget_mb) {
       card.append(
@@ -1702,6 +1731,11 @@ export function render(root, pageState) {
 
   // ---- Section 2: External & Custom Providers -----------------------------
   const externalList = liveBackends.filter((b) => !claimedLocalNames.has(b.name));
+  // An entry the hub could not start is in the file and not in the state. Left
+  // out, it could be neither explained nor edited from here.
+  for (const name of specs.keys()) {
+    if (!liveByName.has(name) && !claimedLocalNames.has(name)) externalList.push({ name, notStarted: true });
+  }
   const extSection = el('section', { class: 'backends-section' },
     el('div', { class: 'section-bar' },
       el('div', {},
@@ -1728,12 +1762,9 @@ export function render(root, pageState) {
       const models = modelsOn(d, b.name);
       const kind = kinds.get(b.name) || '';
       const spec = specs.get(b.name) || null;
-      const online = models.length > 0;
       const brand = inferBrand(b.name, kind, b.remote);
 
-      const statusBadge = online
-        ? el('span', { class: 'chip ok' }, el('span', { class: 'dot ok' }), el('span', { text: t('b_status_online', String(models.length)) }))
-        : el('span', { class: 'chip bad' }, el('span', { class: 'dot bad' }), el('span', { text: t('b_status_offline') }));
+      const statusBadge = backendChip(b, models.length);
 
       const chips = el('div', { class: 'chips' },
         kind ? el('span', { class: 'chip solid', text: kindLabel(kind) }) : null,
@@ -1749,7 +1780,8 @@ export function render(root, pageState) {
               el('h3', { text: b.name, title: b.name }),
               el('div', { class: 'backend-sub mono', text: (spec && spec.base_url) || (kind ? kindLabel(kind) : ''), title: (spec && spec.base_url) || '' }))),
           statusBadge),
-        chips);
+        chips,
+        backendReason(b.notStarted ? null : b, kind));
 
       if (b.budget_mb) {
         card.append(

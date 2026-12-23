@@ -1,5 +1,6 @@
 import { api, backendKind, consumeIntent, copyText, el, skeleton, toast } from '/ui/lib.js';
 import { t } from '/ui/i18n.js';
+import { loadSlot, modelChip, patchStatus } from '/ui/status.js';
 import { brandLabel, brandTile, icon, inferBrand } from '/ui/icons.js';
 
 // draft survives a redraw: a poll that rebuilds this page must not take a
@@ -99,7 +100,7 @@ export function render(root, state) {
       el('span', { class: 'model-picker-text' },
         el('span', { class: 'model-picker-id', text: m.id }),
         el('span', { class: 'model-picker-meta', text: source })),
-      m.loaded ? el('span', { class: 'chip ok', text: t('state_loaded') }) : null);
+      modelChip(m));
   }
 
   const pickerBtn = el('button', {
@@ -117,6 +118,9 @@ export function render(root, state) {
     hidden: true,
   });
   const select = el('div', { class: 'studio-model model-picker' }, pickerBtn, pickerMenu);
+
+  // What the chosen model is doing: the load it is in, or why it would not start.
+  const loading = loadSlot(selectedId);
 
   const optionEls = [];
   let activeIdx = -1;
@@ -149,6 +153,8 @@ export function render(root, state) {
       buildPickerContent(cur),
       icon('chevronDown', 'ico-sm model-picker-caret'),
     );
+    loading.dataset.loadSlot = selectedId;
+    patchStatus();
     optionEls.forEach((opt, i) => {
       opt.setAttribute('aria-selected', chat[i].id === selectedId ? 'true' : 'false');
     });
@@ -266,6 +272,7 @@ export function render(root, state) {
     const started = performance.now();
     // Refresh in-flight console indicator shortly after dispatch.
     const bumpTimer = setTimeout(() => window.dispatchEvent(new Event('modelmux:console-bump')), 250);
+    window.dispatchEvent(new Event('modelmux:watch'));
     try {
       const res = await api('/v1/chat/completions', {
         method: 'POST',
@@ -300,6 +307,8 @@ export function render(root, state) {
         const full = await readStreamResponse(res, (partial) => {
           answer.className = 'answer';
           answer.textContent = partial;
+          status.textContent = t('try_streaming');
+          draft.status = status.textContent;
           draft.answer = partial;
         });
         answer.className = 'answer' + (full ? '' : ' empty');
@@ -357,5 +366,5 @@ export function render(root, state) {
       el('div', {},
         el('div', { class: 'studio-section-head' }, el('span', { text: t('try_answer_label') }), copyAns),
         answer)),
-    el('div', { class: 'studio-foot' }, status)));
+    el('div', { class: 'studio-foot' }, loading, status)));
 }

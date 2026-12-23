@@ -4,6 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/Mikedev115/modelmux/internal/config"
@@ -56,6 +58,15 @@ func runKeysList(args []string, stdout, stderr io.Writer) int {
 			if k.DailyRequests > 0 {
 				fmt.Fprintf(stdout, "  daily=%d", k.DailyRequests)
 			}
+			if k.TPM > 0 {
+				fmt.Fprintf(stdout, "  tpm=%d", k.TPM)
+			}
+			if k.DailyTokens > 0 {
+				fmt.Fprintf(stdout, "  daily_tokens=%d", k.DailyTokens)
+			}
+			if k.MonthlyUSD > 0 {
+				fmt.Fprintf(stdout, "  monthly_usd=%s", strconv.FormatFloat(k.MonthlyUSD, 'f', -1, 64))
+			}
 			fmt.Fprintln(stdout)
 		}
 	}
@@ -72,18 +83,34 @@ func runKeysAdd(args []string, stdout, stderr io.Writer) int {
 	scope := fs.String("scope", "", "comma list: local, remote, admin, backend names, or model:<glob>")
 	rpm := fs.Int("rpm", 0, "chat requests a minute; 0 is no cap")
 	daily := fs.Int("daily", 0, "requests a day to backends off this machine; 0 is no cap")
+	tpm := fs.Int("tpm", 0, "tokens a minute; 0 is no cap")
+	dailyTokens := fs.Int("daily-tokens", 0, "tokens a day; 0 is no cap")
+	monthlyUSD := fs.Float64("monthly-usd", 0, "USD a month; 0 is no cap")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
 	if *name == "" || *env == "" {
 		return finish(stdout, stderr, *asJSON, failUsage("both -name and -env are needed"))
 	}
+	if *tpm < 0 {
+		return finish(stdout, stderr, *asJSON, failUsage("-tpm must not be negative"))
+	}
+	if *dailyTokens < 0 {
+		return finish(stdout, stderr, *asJSON, failUsage("-daily-tokens must not be negative"))
+	}
+	if math.IsNaN(*monthlyUSD) || math.IsInf(*monthlyUSD, 0) || *monthlyUSD < 0 {
+		return finish(stdout, stderr, *asJSON, failUsage("-monthly-usd must be a finite number, 0 or more"))
+	}
 	scopeList, err := splitList(*scope)
 	if err != nil {
 		return finish(stdout, stderr, *asJSON, err)
 	}
 
-	spec := config.KeySpec{Name: *name, TokenEnv: *env, Scope: scopeList, RPM: *rpm, DailyRequests: *daily}
+	spec := config.KeySpec{
+		Name: *name, TokenEnv: *env, Scope: scopeList,
+		RPM: *rpm, DailyRequests: *daily,
+		TPM: *tpm, DailyTokens: *dailyTokens, MonthlyUSD: *monthlyUSD,
+	}
 	cfg, err := editConfig(*path, func(c *config.Config) error {
 		c.UpsertKey(spec)
 		return nil

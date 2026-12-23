@@ -7,7 +7,7 @@
 1. **ห้ามมี secret ลงใน `hub.json` เด็ดขาด** ไฟล์ระบุชื่อตัวแปร environment (`token_env`, `key_env`); ค่าอยู่ใน environment ของโปรเซสที่รัน hub
 2. **ทุกคำสั่งตอบให้เครื่องอ่าน** ส่ง `-json`, อ่าน `ok`, แยกทางตาม exit code (0 ok, 1 ล้มเหลว, 2 usage, 3 config ไม่ถูกต้อง, 4 auth) `stdout` คือคำตอบและไม่มีอย่างอื่น; log อยู่บน `stderr`
 3. **ตรวจสอบก่อนให้บริการ** `modelmux validate` อ่านไฟล์; `modelmux doctor` พิสูจน์ว่าเครื่องนี้ให้บริการได้ (บิลด์ทุก backend, probe แต่ละตัว, stat ทุก GGUF)
-4. **ขณะ hub ทำงาน หน่วยความจำของ hub คือความจริง** backend ถูกนำไปใช้แบบ live ผ่าน hub; คีย์และเส้นทางถูกเขียนลงไฟล์และต้องรีสตาร์ต อย่าแก้ `hub.json` ด้วยมือขณะ hub กำลังทำงาน — การบันทึกครั้งถัดไปจะเขียนไฟล์ใหม่จากหน่วยความจำ
+4. **ขณะ hub ทำงาน หน่วยความจำของ hub คือความจริง** backend ถูกนำไปใช้แบบ live ผ่าน hub; คีย์และเส้นทางถูกเขียนลงไฟล์และต้องรีสตาร์ต การบันทึกจะหยุดเฉพาะโมเดล llama.cpp ที่ command line เปลี่ยน (`binary`, `path`, `port`, `ctx`, `ngl`, `kind`, `args`, `env`) หรือถูกลบ โมเดลอื่นที่โหลดอยู่ทำงานและตอบต่อไป อย่าแก้ `hub.json` ด้วยมือขณะ hub กำลังทำงาน — การบันทึกครั้งถัดไปจะเขียนไฟล์ใหม่จากหน่วยความจำ
 5. **request จะออกจากเครื่องนี้ได้เฉพาะเมื่อเส้นทางระบุไว้เท่านั้น** `routes[].on` ว่างหมายถึงไม่เคยเลย นั่นคือค่าเริ่มต้นและตั้งใจให้เป็นแบบนั้น
 
 ## เส้นทางหลัก
@@ -43,7 +43,7 @@ modelmux models -config hub.json -json
 | `node` | modelmux อีกตัวบนเครือข่ายให้บริการโมเดล | `name`, `base_url`, `key_env` ถ้า hub นั้นมีคีย์ |
 | `anthropic` | Claude เป็นตัวสำรองที่ประกาศไว้; prompt อาจออกจากเครื่องนี้ | `name`, `key_env`, `models[]` |
 | `google` | Gemini เป็นตัวสำรองที่ประกาศไว้ | `name`, `key_env`, `models[]` |
-| `openai` | เซิร์ฟเวอร์ที่พูดได้เฉพาะ OpenAI API — Magnitude, LM Studio, vLLM, API ที่รองรับ OpenAI | `name`, `base_url` = root ของ API รวมเวอร์ชัน เช่น `http://127.0.0.1:10100/inference/v1`; `key_env` เมื่อเซิร์ฟเวอร์ขอคีย์, `remote` เมื่อเครื่องอื่นรันมัน |
+| `openai` | เซิร์ฟเวอร์ที่พูดได้เฉพาะ OpenAI API — vLLM, SGLang, Magnitude, LM Studio, API ที่รองรับ OpenAI | `name`, `base_url` = root ของ API รวมเวอร์ชัน เช่น `http://127.0.0.1:10100/inference/v1`; `key_env` เมื่อเซิร์ฟเวอร์ขอคีย์, `remote` เมื่อเครื่องอื่นรันมัน |
 
 id ของโมเดลที่สอง backend ให้บริการทั้งคู่จะถูกรายงานเป็นความขัดแย้ง และตัวแรกได้ id ไป; ให้ `prefix` (`"desk:"`) กับตัวใดตัวหนึ่งแทนที่จะปล่อยให้สองเครื่องแย่งชื่อเดียวกัน
 
@@ -91,6 +91,28 @@ id ของโมเดลที่สอง backend ให้บริกา�
  "spec": {"name": "magnitude", "base_url": "http://127.0.0.1:10100/inference/v1"}}
 ```
 
+vLLM (พอร์ตเริ่มต้น 8000) และ SGLang (พอร์ต 30000) คือรายการ `openai` ต้องเริ่มเซิร์ฟเวอร์เอง hub ไม่เคยเริ่มให้ `/v1/embeddings` และ `/v1/rerank` ถูกส่งต่อไปหามัน และอาร์เรย์ rerank ของ SGLang ถูกเขียนใหม่เป็นรูปแบบ Jina ที่ hub ตอบ รายการโมเดลของทั้งสองไม่บอกว่าโมเดลใช้ทำอะไร เซิร์ฟเวอร์ embedding หรือ rerank จึงต้องระบุ `capabilities`:
+
+```json
+{"kind": "openai",
+ "spec": {"name": "vllm-1", "base_url": "http://127.0.0.1:8000/v1", "prefix": "gpu1:"}}
+```
+
+```json
+{"kind": "openai",
+ "spec": {"name": "sglang-embed", "base_url": "http://127.0.0.1:30000/v1",
+          "prefix": "embed:", "capabilities": ["embedding"]}}
+```
+
+เซิร์ฟเวอร์สองตัวที่ใช้โมเดลเดียวกันต้องมี `prefix` คนละค่า แล้วให้ selector แบ่ง request ระหว่างกัน:
+
+```json
+"selectors": {"big": {"strategy": "least_busy",
+  "targets": ["gpu1:Qwen/Qwen3-0.6B", "gpu2:Qwen/Qwen3-0.6B"]}}
+```
+
+`least_busy` นับ request ที่ hub นี้ส่ง ไม่ใช่คิวภายใน engine selector ไม่ผสมเป้าหมายในเครื่องนี้กับเป้าหมาย remote; กรณีนั้นต้องใช้ route ที่มีรายการ `on`
+
 ## รายการอ้างอิงฟิลด์ `hub.json`
 
 ค่าเริ่มต้นคือสิ่งที่ `Normalize` เขียนเมื่อไม่ได้ระบุฟิลด์นั้น
@@ -99,6 +121,34 @@ id ของโมเดลที่สอง backend ให้บริกา�
 |:--|:--|:--|:--|
 | `bind` | string | `127.0.0.1:11435` | `host:port`; ถ้าไม่ใช่ loopback ต้องใช้ TLS |
 | `token_env` | string | `MODELMUX_TOKEN` | env ที่เก็บ token ตัวเดียว; token นั้นนับเป็นคีย์ admin ชื่อ `default` |
+| `auth_mode` | string | `""` | `none` (No-Auth, อนุญาตเฉพาะ loopback รวมถึง `-addr`) หรือ `api_key` (บังคับ API key ทุก request); ว่าง = อัตโนมัติ |
+| `api_format` | string | `dual` | โปรไฟล์ API เริ่มต้นฝั่ง client (`dual`, `openai`, หรือ `anthropic`); backend ทั้งหมดยังรวมอยู่ในพูล hub ไม่ว่าโปรไฟล์ไหน |
+| `enable_openai` | bool | `true` | เปิด/ปิดปลายทางที่รองรับ OpenAI แบบ live |
+| `enable_anthropic` | bool | `true` | เปิด/ปิด Anthropic Messages API (`/v1/messages`) แบบ live |
+| `cors_origins` | []string | `[]` | origin ของ CORS ที่อนุญาต (`*` หรือ origin แบบ `http(s)`), ใช้แบบ live; บน hub ที่ไม่ใช้คีย์ นี่คือเว็บและชื่อโฮสต์เพิ่มเติมชุดเดียวที่เข้าได้ และ `*` ไม่ครอบคลุมเส้นทาง admin |
+| `gateway.request_timeout` | string | `""` | Go duration จำกัดเวลาดำเนินการ request ไป upstream; ว่าง = ไม่จำกัด |
+| `gateway.max_retries` | int | `0` | retry (0–10) เมื่อเชื่อมต่อ upstream ขาดหรือได้ 5xx ชั่วคราว |
+| `gateway.fallback_policy` | string | `explicit` | `explicit` (เฉพาะเส้นทางที่มี `on`), `local_only` (fallback อัตโนมัติระหว่าง backend ในเครื่อง), หรือ `fail_fast` (ไม่ fallback); request ไม่ออกจากเครื่องเว้นแต่เส้นทางระบุ `on` ไว้ |
+| `gateway.max_concurrent` | int | `0` | จำนวน request พร้อมกันสูงสุดของ gateway ทั้งหมดทุกโมเดล (0 = ไม่จำกัด) |
+| `gateway.token_saver` | string | `lossless` | ตัดไบต์ที่มองไม่เห็นออกจาก tool result ก่อน request ถึง backend: `off`, `lossless` (เฉพาะไบต์ที่มองไม่เห็น), หรือ `safe` (เพิ่มตัวกรอง tool output); header `X-Modelmux-Token-Saver: off` ข้ามเฉพาะ request นั้น |
+| `gateway.streaming` | bool | `true` | อนุญาต SSE streaming บนเส้นทาง chat และ messages |
+| `logging.level` | string | `info` | ระดับ logger แบบ live (`error`, `warn`, `info`, `debug`) |
+| `logging.track_usage` | bool | `true` | บันทึก telemetry request/token ต่อโมเดลและต่อคีย์ |
+| `logging.retention_days` | int | `30` | ลบ analytics event ที่เก็บไว้นานเกินจำนวนวัน (0 = เก็บตลอด); เดือนปฏิทินปัจจุบันตามเวลาท้องถิ่นยังถูกเก็บไว้เมื่อคีย์ใดก็ตามตั้ง `monthly_usd` |
+| `rag.dir` | string | `rag` | โฟลเดอร์เก็บไฟล์ JSON ของ vector store; พาธสัมพัทธ์คิดเทียบกับโฟลเดอร์ของ `hub.json` |
+| `rag.default_embedding_model` | string | `""` | id ของโมเดลที่ใช้เมื่อ ingest ไม่ได้ระบุโมเดล embedding; ว่างหมายถึง request ต้องระบุเอง |
+| `rag.chunk_chars` | int | `2000` | ขนาด chunk หน่วย rune, 128–32000; 0 = ค่าเริ่มต้น |
+| `rag.chunk_overlap_chars` | int | `200` | จำนวน rune ที่ทวนต้น chunk ถัดไป; 0 = ค่าเริ่มต้น; ต้อง ≥ 0 และน้อยกว่า `chunk_chars` |
+| `rag.max_file_bytes` | int | `10485760` | ขนาดไฟล์อัปโหลดสูงสุดเป็นไบต์, 1024–67108864 (1 KiB–64 MiB); 0 = ค่าเริ่มต้น |
+| `model_limits.<id>` | object | `{}` | เพดานต่อโมเดลแบบ live (`concurrency`, `rpm`, `tpm`, `daily_tokens`; แต่ละค่าต้องไม่เป็นลบ, 0 = ไม่จำกัด) บังคับใช้ทุก kind ของ backend โดยไม่ต้องรีสตาร์ต |
+| `model_settings.<id>` | object | `{}` | override ต่อโมเดลแบบ live (`enabled`, `aliases`, `max_context`, `temperature` 0–2, `max_tokens`, `priority`, `pricing`, `cache`) ใช้ทุก backend โดยไม่ต้องรีสตาร์ต |
+| `model_settings.<id>.priority` | int | `0` | ค่ามากกว่าถูกเลือกก่อน; ใช้เฉพาะ selector `least_busy`, `latency` และ `round_robin` (`pin` และ `warm` ไม่สนใจค่านี้) |
+| `model_settings.<id>.pricing.input_per_mtok` | number | `0` | USD ต่อล้าน input token, 0–1000000 |
+| `model_settings.<id>.pricing.output_per_mtok` | number | `0` | USD ต่อล้าน output token, 0–1000000; ถ้าราคาทั้งคู่เป็น 0 จะลบบล็อก `pricing` |
+| `model_settings.<id>.cache` | object | — | มีอยู่ = เปิด response cache ของโมเดลนี้; ค่าเริ่มต้น `ttl` `5m`, `max_entries` `128`, `max_bytes` `8388608` |
+| `model_settings.<id>.cache.ttl` | string | `5m` | Go duration, 1s–24h; ว่าง = ค่าเริ่มต้น |
+| `model_settings.<id>.cache.max_entries` | int | `128` | 1–10000; 0 = ค่าเริ่มต้น |
+| `model_settings.<id>.cache.max_bytes` | int | `8388608` | 1024–1073741824 (1 KiB–1 GiB); 0 = ค่าเริ่มต้น |
 | `tls_cert`, `tls_key` | string | — | ตั้งทั้งคู่หรือไม่ตั้งเลย; เปลี่ยน listener เป็น HTTPS |
 | `allow_plaintext` | bool | `false` | bind แบบไม่ใช่ loopback ที่ไม่มี TLS, เฉพาะหลังอุโมงค์ที่เข้ารหัสอยู่แล้ว; เตือนทุกครั้งที่เริ่ม |
 | `ollama[].name` | string | — | จำเป็น; ชื่ออยู่ในเนมสเปซเดียวกันทุก kind |
@@ -150,17 +200,26 @@ id ของโมเดลที่สอง backend ให้บริกา�
 | `openai[].key_env` | string | `""` | env ที่เก็บคีย์ bearer; ว่างหมายถึงเซิร์ฟเวอร์รับ request โดยไม่ต้องมีคีย์; ต้องตรงกับ `^[A-Za-z_][A-Za-z0-9_]*$` |
 | `openai[].prefix` | string | `""` | ต้องมีรูปแบบเหมือน `"desk:"`; ห้ามซ้ำ |
 | `openai[].remote` | bool | `false` | true = เครื่องอื่น; คีย์ local เท่านั้นไปถึงไม่ได้ |
+| `openai[].models` | []string | `[]` | รายการ id ของโมเดลแบบระบุเอง (ไม่บังคับ); เมื่อว่าง จะค้นหาโมเดลอัตโนมัติจาก `GET {base_url}/models` |
+| `openai[].capabilities` | []string | `["chat"]` | สิ่งที่โมเดลของเซิร์ฟเวอร์นี้ทำได้: `chat`, `embedding`, `rerank`, `vision`; ห้ามซ้ำ; กำหนดว่าหน้าเว็บแสดงโมเดลไว้ที่ไหน ไม่ได้กำหนดว่าเส้นทางไหนถูกส่งต่อ |
 | `routes[].model` | string | — | id ของโมเดลที่ client ขอ; ห้ามซ้ำ |
 | `routes[].chain` | []string | — | ต้องไม่ว่าง; id ของโมเดลของแต่ละ candidate ตามลำดับ |
 | `routes[].on` | []string | `[]` | `start_failed`, `http_error`, `empty_response`; ว่าง = ไม่เคย |
 | `keys[].name` | string | — | จำเป็น; ห้ามซ้ำ |
-| `keys[].token_env` | string | — | จำเป็น; env ที่เก็บ token |
+| `keys[].token_env` | string | — | env ที่เก็บ token (จำเป็นเว้นแต่ตั้ง `token_hash`) |
+| `keys[].token_hash` | string | `""` | SHA-256 digest 64 ตัวอักษร hex ตัวพิมพ์เล็กของ API key ที่สร้างขึ้น (ไม่เคยเก็บ plaintext) |
+| `keys[].key_prefix` | string | `""` | prefix ที่แสดงได้และไม่เป็นความลับสำหรับคีย์ที่สร้างขึ้น (เช่น `mmx_live_a1b2••••c3d4`) |
+| `keys[].created_at` | string | `""` | เวลาสร้างแบบ RFC3339 สำหรับคีย์ที่สร้างขึ้น |
+| `keys[].revoked` | bool | `false` | true = คีย์ถูกปฏิเสธทันทีโดยไม่ลบข้อมูลของมัน |
 | `keys[].scope` | []string | `[]` | `local`, `remote`, `admin`, ชื่อ backend หรือแพตเทิร์น `model:<glob>`; ว่าง = local อย่างเดียว; คำที่ไม่ใช่สิ่งเหล่านี้จะถูกปฏิเสธ |
 | `keys[].rpm` | int | `0` | request แชทต่อนาที; 0 = ไม่จำกัด |
 | `keys[].daily_requests` | int | `0` | request ต่อวันไปยัง backend นอกเครื่องนี้; 0 = ไม่จำกัด |
+| `keys[].tpm` | int | `0` | token ต่อนาที; 0 = ไม่จำกัด |
+| `keys[].daily_tokens` | int | `0` | token ต่อวันปฏิทินตามเวลาท้องถิ่น; 0 = ไม่จำกัด |
+| `keys[].monthly_usd` | number | `0` | ค่าใช้จ่าย USD ต่อเดือนปฏิทินตามเวลาท้องถิ่น; finite, ≥ 0; 0 = ไม่จำกัด |
 | `selectors.<name>` | object | — | id ของโมเดลเสมือนที่ client ขอได้; รูปแบบ id ของโมเดล, และห้ามเป็น id ของโมเดลหรือ alias ที่มีอยู่ในไฟล์แล้ว |
-| `selectors.<name>.strategy` | string | — | `pin` = `targets[0]` เสมอ; `warm` = เป้าหมายแรกที่โหลดอยู่แล้ว, จากนั้นเป้าหมายแรกที่ backend บอกว่าพร้อม, จากนั้น `targets[0]` |
-| `selectors.<name>.targets` | []string | — | จำเป็น, ต้องไม่ว่าง; id ของโมเดลหรือ alias ที่ไฟล์นี้ตั้งค่าไว้ เรียงตามลำดับความชอบ |
+| `selectors.<name>.strategy` | string | — | `pin` = `targets[0]` เสมอ; `warm` = เป้าหมายแรกที่โหลดอยู่แล้ว, จากนั้นเป้าหมายแรกที่ backend บอกว่าพร้อม, จากนั้น `targets[0]`; `least_busy` = request ที่กำลังทำงานน้อยที่สุด; `latency` = latency ล่าสุดต่ำที่สุด (ต้องมีอย่างน้อย 5 ตัวอย่าง); `round_robin` = วนตามลำดับ target สามตัวหลังใช้เฉพาะเป้าหมายที่ผ่านเงื่อนไขและมี `priority` สูงสุด |
+| `selectors.<name>.targets` | []string | — | จำเป็น, ต้องไม่ว่าง; id ของโมเดลหรือ alias ที่ไฟล์นี้ตั้งค่าไว้ เรียงตามลำดับความชอบ; โมเดลของ `openai` อ้างด้วย `prefix` หรือด้วยการอยู่ใน `models` เมื่อไม่มี prefix; เป้าหมาย `openai` แบบ local และ remote ผสมกันไม่ได้ |
 
 id ของโมเดลต้องตรงกับ `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$` และห้ามมี `..` prefix ต้องตรงกับ `^[A-Za-z0-9][A-Za-z0-9._-]*:$`
 
@@ -172,33 +231,103 @@ id ของโมเดลต้องตรงกับ `^[A-Za-z0-9][A-Za-z0-
 
 id ขาเข้าถูกแปลงก่อนจะมีการส่งต่อใด ๆ: alias จากรายการ `aliases` ของโมเดลจะกลายเป็น id ของโมเดลที่มันชี้ไป ดังนั้นเส้นทาง, concurrency limit และ backend จะเห็น canonical id ทั้งหมด ขณะที่บรรทัด log, metric และคำตอบยังคง id ที่ client ส่งมา `use_model_name` และ `filters` ติดไปกับ id ไม่ใช่กับ backend ที่ตอบ: ชื่อหรือฟิลเตอร์ที่ประกาศบนรายการ llama.cpp จะมีผลเมื่อเซิร์ฟเวอร์ Ollama ให้บริการ id เดียวกันนั้น และการเขียนใหม่จะทำกับบอดี้ที่อะแดปเตอร์กำลังจะส่ง — รวมถึง payload ที่ `/api/embed` สร้างด้วย node เป็นข้อยกเว้นเดียว: id ของมันเป็นของมันเอง บอดี้ของมันจึงถูกส่งต่อตรงตามที่มาถึง `/v1/models` ตัดโมเดล `hidden` และ alias ของมันออก และแสดง alias ทุกตัวของโมเดลที่มองเห็นเป็นรายการของตัวเอง เรียงตามโมเดลแล้วตาม alias
 
+## RAG, ราคา, แคช และ selectors
+
+ส่วนเหล่านี้อยู่ใน `hub.json` ข้าง ๆ รายการ backend:
+
+```json
+{
+  "rag": {
+    "dir": "rag",
+    "default_embedding_model": "bge-m3",
+    "chunk_chars": 2000,
+    "chunk_overlap_chars": 200,
+    "max_file_bytes": 10485760
+  },
+  "model_settings": {
+    "cloud:claude-sonnet-4-5": {
+      "priority": 10,
+      "pricing": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+      "cache": {"ttl": "5m", "max_entries": 128, "max_bytes": 8388608}
+    }
+  },
+  "keys": [
+    {"name": "laptop", "token_env": "LAPTOP_TOKEN", "scope": ["local"],
+     "tpm": 120000, "daily_tokens": 2500000, "monthly_usd": 12.5}
+  ],
+  "selectors": {
+    "fast": {"strategy": "least_busy",
+             "targets": ["local:qwen3-4b", "gpu:qwen3-4b", "desk:qwen3-4b"]}
+  }
+}
+```
+
+**RAG อยู่ในเครื่องและรองรับข้อความเท่านั้น** `rag.dir` (ค่าเริ่มต้น `rag`, สัมพัทธ์กับโฟลเดอร์ของ `hub.json`) เก็บไฟล์ JSON หนึ่งไฟล์ต่อหนึ่ง vector store และการลบ store จะลบไฟล์นั้นด้วย `POST /v1/rag/ingest` รับไฟล์ข้อความที่เข้ารหัส base64 (`file.filename`, `file.content`, `file.content_type` ไม่บังคับ) พร้อม `ingest_options` (`vector_store.vector_store_id` เพื่อต่อท้าย store เดิม, `name` สำหรับ store ใหม่, `embedding.model`, `chunk_chars` / `chunk_overlap_chars` ไม่บังคับ) แล้วแบ่งเป็น chunk ขนาด `chunk_chars` rune พร้อมส่วนซ้อนทับ ไม่มีการแยกเนื้อหา PDF หรือรูปภาพ hub ที่เริ่มโดยไม่มีไฟล์ config จะไม่มีโฟลเดอร์ RAG และตอบ `503` พร้อม `rag_unavailable` `POST /v1/rag/query` สร้าง embedding ของข้อความผู้ใช้ล่าสุด ดึงจาก `retrieval_config.vector_store_id` (`retrieval_config.top_k` ไม่บังคับ ค่าเริ่มต้น 10) อาจ rerank (`rerank.enabled`, `rerank.model`, `rerank.top_n` ค่าเริ่มต้น 5) แล้วส่ง request แชทโดยใส่ข้อความอ้างอิงแบบมีเลขใน system message; คำตอบแบบไม่สตรีมมี `_hidden_params.search_results` (และ `rerank_results` เมื่อ rerank ทำงาน) `POST /v1/vector_stores/{id}/search` คืน chunk ที่จัดอันดับ (`query` จำเป็น, `max_num_results` ค่าเริ่มต้น 5 สูงสุด 50) โดยไม่เรียกแชท
+
+**ราคาและค่าใช้จ่าย** `pricing` เป็น USD ต่อล้าน token; แต่ละ request ที่จบมีค่าใช้จ่าย `input/1e6 * input_per_mtok + output/1e6 * output_per_mtok` ปัดเป็นหกทศนิยม โดยค้นหา resolved target id ก่อน id ที่ขอ การแก้ราคาไม่เขียนย้อนหลัง event ที่บันทึกไว้ `GET /hub/v1/analytics` เพิ่มยอดรวม `cost_usd` และ `cache_hits`, `cost_usd` ในแต่ละแถวโมเดล คีย์ และ series, และฟิลด์ limit/used ต่อคีย์ (`tpm_limit`, `tpm_used`, `daily_tokens_limit`, `daily_tokens_used`, `monthly_usd_limit`, `monthly_usd_used`) โมเดลที่ไม่ได้ตั้งราคามีค่าใช้จ่าย 0 ดังนั้นเพดาน `monthly_usd` จึงหยุดค่าใช้จ่ายของโมเดลนั้นไม่ได้
+
+**Response cache** การมีออบเจกต์ `cache` เปิดแคชแบบจับคู่ตรงทุกไบต์ในหน่วยความจำต่อโมเดล โดยคีย์มาจากบอดี้ request ที่จัดรูปแบบเดียวกัน (ไม่สนช่องว่าง ลำดับคีย์ `stream` และ `stream_options`) บวก target และ path request ที่เข้าเงื่อนไขคือแชทแบบไม่สตรีมที่มี effective temperature 0 (บอดี้ `temperature` 0 หรือไม่มี `temperature` และ `model_settings.<id>.temperature` เป็น 0), embeddings และ rerank; เฉพาะพวกนี้ที่มี `X-Modelmux-Cache: hit|miss` RAG query ไม่ถูกแคชเลย cache hit ไม่มีค่าใช้จ่ายและบันทึกเป็น cache hit แต่ token ของมันยังนับกับงบของโมเดลและคีย์ การเปลี่ยนค่า cache ของโมเดลหรือลบมันออกจะล้างรายการของโมเดลนั้น และ cache ไม่รอดข้ามการรีสตาร์ต
+
+**งบรายเดือนและการเก็บรักษา** ตัวนับ `tpm` และ `daily_tokens` อยู่ในหน่วยความจำ ค่าใช้จ่ายรายเดือนของ `monthly_usd` มาจาก ledger ของ analytics ซึ่งอยู่ในหน่วยความจำและถูกเพิ่มต่อท้ายไฟล์ `<config-name>.metrics.jsonl` ข้าง ๆ เมื่อ `logging.track_usage` เป็นจริง (ค่าเริ่มต้น); การรีสตาร์ตจะสร้าง ledger ใหม่จากไฟล์นั้น เมื่อมีคีย์ใดตั้ง `monthly_usd` event ของเดือนปฏิทินปัจจุบันตามเวลาท้องถิ่นจะถูกเก็บไว้แม้ `logging.retention_days` จะสั้นกว่า เพื่อให้การรีสตาร์ตยังบังคับงบได้ เมื่อ `logging.track_usage=false` ค่าใช้จ่ายรายเดือนถูกเก็บในหน่วยความจำเท่านั้น (ยังบังคับใช้แบบ live) และค่าใช้จ่ายที่สะสมระหว่างปิดจะหายไปเมื่อรีสตาร์ต request ที่ถูกปฏิเสธจะตอบ `429` พร้อม `Retry-After` และ code `key_tpm_limit`, `key_daily_tokens` หรือ `key_monthly_budget`
+
+**กลยุทธ์ selector และ priority** `pin` เลือก `targets[0]` เสมอ; `warm` เลือกเป้าหมายแรกที่โหลดอยู่ จากนั้นเป้าหมายแรกที่ backend รายงานว่าพร้อม จากนั้น `targets[0]`; ทั้งคู่ไม่สนใจ priority `least_busy`, `latency` และ `round_robin` จะตัดเป้าหมายที่ให้บริการ request นี้ไม่ได้ออกก่อน (resolve ไม่ได้, อยู่นอก scope ของคีย์ที่เรียก, เป็น local ขณะ paused, หรือกำลัง cooling) แล้วเก็บเฉพาะกลุ่ม `priority` สูงสุด (`model_settings.<id>.priority` ค่ามากกว่าก่อน โดยค้น resolved id ก่อน target id); เป้าหมาย priority ต่ำกว่าจะถูกใช้เมื่อเป้าหมายที่สูงกว่าทั้งหมดใช้ไม่ได้แล้วเท่านั้น ในพูลนั้น `least_busy` เลือก request ที่กำลังทำงานน้อยที่สุด, `latency` เลือก latency ล่าสุดต่ำที่สุด (EWMA จากคำตอบที่สำเร็จ; เป้าหมายต้องมี 5 ตัวอย่าง และเป้าหมายแรกชนะเมื่อไม่มีตัวใดถึง 5), `round_robin` วนตามลำดับ target เมื่อไม่มีเป้าหมายที่เข้าเงื่อนไขเลย จะถอยไปใช้ `targets[0]` ตัวนับ round-robin และค่าประมาณ latency อยู่ในหน่วยความจำและรีเซ็ตเมื่อรีสตาร์ต
+
+**Header overhead** `X-Modelmux-Overhead-Ms` คือจำนวนมิลลิวินาทีแบบจำนวนเต็มตั้งแต่เข้า handler จนส่งต่อให้ backend บน `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`, `/v1/rerank`, `/v1/responses` และ `/v1/rag/query`; ไม่รวมเวลาโหลด คิว และสร้างคำตอบของ backend นิยามและวิธีวัด: [`docs/benchmarks.md`](benchmarks.md)
+
 ## เส้นทางของผู้ดูแลและ client นอกเหนือจาก /v1
 
-มีเจ็ดเส้นทางข้าง ๆ รูปแบบ OpenAI แต่ละเส้นทางมีกับดักหนึ่งอย่าง; กับดักนั้นคือจุดประสงค์ของเส้นทาง ไม่ใช่บั๊กที่ต้องเลี่ยง
+มีเส้นทางเหล่านี้ข้าง ๆ รูปแบบ OpenAI แต่ละเส้นทางมีกับดักหนึ่งอย่าง; กับดักนั้นคือจุดประสงค์ของเส้นทาง ไม่ใช่บั๊กที่ต้องเลี่ยง
 
 | เส้นทาง | สิทธิ์เข้าถึง | คำตอบ |
 |:--|:--|:--|
 | `POST /v1/responses` | คีย์ใดก็ได้ | OpenAI Responses API ส่งต่อไปยัง backend ที่ให้บริการ `model` |
+| `POST /v1/rag/ingest` | คีย์ใดก็ได้ | `{"id":"ingest_…","status":"completed","vector_store_id":"vs_…","file_id":"file_…","chunks":N}` |
+| `POST /v1/rag/query` | คีย์ใดก็ได้ | chat completion ที่มีข้อความอ้างอิงใน system message; แบบไม่สตรีมมี `_hidden_params.search_results` |
+| `POST /v1/vector_stores/{id}/search` | คีย์ใดก็ได้ | `{"object":"vector_store.search_results.page","search_query":[…],"data":[…],"has_more":false,"next_page":null}` |
 | `GET /upstream/{backend}/{path...}` | admin | เซิร์ฟเวอร์ของ backend หนึ่งแบบดิบ: `/slots` ของ llama.cpp, `/api/ps` ของ Ollama |
 | `POST /hub/v1/models/{id}/unload` | admin | `{"unloaded":"<canonical id>"}` |
 | `POST /hub/v1/pause` | admin | `{"paused":true,"unloaded":N}` |
 | `POST /hub/v1/resume` | admin | `{"paused":false}` |
 | `GET /hub/v1/events` | admin | บอดี้ของ `/hub/v1/state` ในรูปแบบ server-sent events |
 | `POST /hub/v1/inflight/{id}/cancel` | admin | `{"cancelled":"<id>"}` |
+| `GET /hub/v1/config/export` | admin | `hub.json` เป็นไฟล์ดาวน์โหลด |
+| `POST /hub/v1/config/import` | admin | `{"ok":true,"restart_required":true}` |
+| `GET /hub/v1/env-check?name=N` | admin | `{"name":"N","found":true}`; ไม่เคยเป็นค่าของมัน |
+| `POST /hub/v1/backends` | admin | `{"ok":true}` |
+| `POST /hub/v1/backends/test` | admin | ผลทดสอบรายการหนึ่ง โดยไม่บันทึกอะไร |
+| `DELETE /hub/v1/backends/{kind}/{name}` | admin | `{"ok":true}` |
+| `POST /hub/v1/auth-mode` | admin | `{"ok":true}` |
+| `POST /hub/v1/limits` | admin | `{"ok":true}` |
+| `DELETE /hub/v1/limits/{model}` | admin | `{"ok":true}` |
+| `DELETE /hub/v1/models/{id}/settings` | admin | `{"ok":true}` |
+| `POST /hub/v1/keys/{name}/revoke` | admin | `{"ok":true,"revoked":true}` |
+| `POST /hub/v1/maintenance/clear-logs` | admin | `{"ok":true}` |
+| `POST /hub/v1/maintenance/clear-cache` | admin | `{"ok":true}` |
 | `POST /hub/v1/settings` | admin | `{"ok":true,"restart_required":true}` |
+| `POST /hub/v1/gateway` | admin | `{"ok":true}` |
+| `POST /hub/v1/models/{id}/settings` | admin | `{"ok":true}` |
 | `POST /hub/v1/keys` | admin | `{"ok":true,"restart_required":true}` |
+| `POST /hub/v1/keys/generate` | admin | `{"ok":true,"key":"mmx_live_…","record":{…}}` |
 | `DELETE /hub/v1/keys/{name}` | admin | `{"ok":true,"restart_required":true}` |
 | `POST /hub/v1/routes` | admin | `{"ok":true,"restart_required":true}` |
 | `DELETE /hub/v1/routes/{model}` | admin | `{"ok":true,"restart_required":true}` |
 | `POST /hub/v1/selectors` | admin | `{"ok":true,"restart_required":true}` |
 | `DELETE /hub/v1/selectors/{name}` | admin | `{"ok":true,"restart_required":true}` |
+| `GET /hub/v1/rag/stores` | admin | `{"stores":[…]}` |
+| `GET /hub/v1/rag/stores/{id}` | admin | store หนึ่งพร้อม `files[]`, `chunks` และ `bytes` |
+| `DELETE /hub/v1/rag/stores/{id}` | admin | `{"deleted":"<id>"}` |
 
 - `POST /v1/responses` เป็นเพียงการส่งผ่านเท่านั้น id ถูกแปลงและจองสล็อต concurrency ของมันเหมือนกับแชท แต่บอดี้และคำตอบไม่ถูกแปล backend ที่ส่งต่อรูปร่างนี้ไม่ได้ (Anthropic, Google) จึงตอบ `501` แทนการเดา candidate แรกของเส้นทางตอบ; ไม่มี fallback
 - `GET /upstream/{backend}/{path...}` ไม่โหลดโมเดลเลย โมเดล llama.cpp ถูกรายงานที่พอร์ตที่ตั้งค่าไว้ไม่ว่ามันจะทำงานอยู่หรือไม่ ดังนั้น `/upstream/gpu/<model id>/slots` บนโมเดลที่หยุดอยู่จะเป็น `502` บอกว่ามันไม่ได้โหลด — นั่นคือสิ่งที่สังเกตได้ ไม่ใช่ความล้มเหลวที่ต้องแก้ สำหรับ llama.cpp id ของโมเดลคือส่วนแรกของพาธเพราะแต่ละโมเดลมีพอร์ตของตัวเอง; Ollama และ node ใช้พาธทั้งหมด พาธที่ปีนออก (`..`) จะเป็น `400`
 - `POST /hub/v1/models/{id}/unload` หยุดโปรเซสของโมเดลทันทีด้วยการหยุดแบบ graceful และยกเลิก idle timer ของมัน การ unload ของผู้ดูแลเป็นการตัดสินใจ: request ที่กำลังทำงานอยู่บนโมเดลนั้นจะถูกหยุดไปด้วย และผู้เรียกจะเห็น proxy error การ unload ครั้งที่สองเป็น `404`, id ของ Ollama หรือ node เป็น `501` (hub ไม่ได้เป็นเจ้าของโปรเซสเหล่านั้น) และ alias ถูกยอมรับและตอบกลับด้วย canonical id
 - `POST /hub/v1/pause` คือสวิตช์บำรุงรักษา มันตั้งแฟล็ก paused แล้วหยุดทุกโมเดลบนเครื่องนี้ที่เป็นเจ้าของโปรเซส (`llamacpp`, ผ่าน unload เดียวกัน) และตอบว่าหยุดไปกี่ตัว; `POST /hub/v1/resume` ล้างแฟล็ก hub ที่ paused ยังให้บริการ candidate ที่เป็นคลาวด์และ node ตัวสำรองที่ประกาศไว้จึงยังตอบอยู่; เฉพาะ request ที่ทั้ง chain อยู่ในเครื่องจะได้คำตอบ `503` พร้อม `"code":"paused"` และข้อความที่ระบุ `POST /hub/v1/resume`; `/hub/v1/state` รายงาน `"paused": true|false` ทั้งสองกรณี
+- `/hub/v1/state` บอกว่าแต่ละโมเดลและ backend กำลังทำอะไร โมเดลมี `status` เมื่อไม่ได้อยู่เฉย ๆ หรือโหลดแล้ว: `phase` เป็น `waiting` (รอหน่วยความจำ), `loading`, `stopping` หรือ `failed` พร้อม `elapsed_ms`, `last_load_ms` และ `progress` (0–1) เฉพาะเมื่อเซิร์ฟเวอร์ของโมเดลรายงานมา ซึ่ง `llama-server` ปกติไม่รายงาน ถ้าล้มเหลวจะมี `code`: `port_busy`, `no_memory`, `exited`, `crashed`, `timeout` หรือ `start_failed` และ request ถัดไปจะลองใหม่ ส่วน backend มี `online` และถ้าไม่ online จะมี `problem.code`: `timeout`, `refused`, `dns`, `unauthorized` หรือ `error` ข้อความ error จริง (`detail`) ส่งให้ admin เท่านั้น
+- backend ที่ไม่ตอบจะหน่วง request ของโมเดลใน backend อื่นไม่เกิน 3 วินาทีในครั้งแรก และ 250 ms หลังจากนั้น request ส่วนใหญ่ไม่ต้องรอเลย และ hub จะกลับไปใช้ backend นั้นทันทีที่มันตอบ
 - `GET /hub/v1/events` คือเส้นทาง state ในรูปแบบ SSE: หนึ่งเฟรม `event: state` ที่มี JSON เดียวกันตอนเชื่อมต่อ จากนั้นมีเฟรมเฉพาะเมื่อ JSON นั้นเปลี่ยน (เทียบด้วย SHA-256) และคอมเมนต์ `: ping` ทุก 15 วินาทีเพื่อไม่ให้ proxy ปิดการเชื่อมต่อที่ idle ไม่มีการเล่นซ้ำ: client ที่เชื่อมต่อใหม่จะได้ state ปัจจุบัน ซึ่งเป็นทั้งหมดของ snapshot
-- `POST /hub/v1/settings`, `/hub/v1/keys`, `/hub/v1/routes` และ `/hub/v1/selectors` (พร้อมรูปแบบ `DELETE` ของมัน) เขียน `hub.json` ไฟล์เดียวกันผ่านการ validate, build และ atomic save แบบเดียวกับการแก้ backend และตอบ `restart_required: true`: hub ที่กำลังทำงานอ่านตัวฟัง, คีย์, เส้นทาง และตัวเลือกตอนเริ่ม `POST /hub/v1/settings` รับ `bind`, `token_env`, `tls_cert`, `tls_key` และ `allow_plaintext`; บอดี้ของคีย์คือรายการ `keys[]` (`token_env`, ไม่เคยเป็น token), บอดี้ของเส้นทางคือรายการ `routes[]`, และบอดี้ของตัวเลือกคือ `{"name","strategy","targets"}` การลบชื่อที่ไฟล์ไม่มีจะเป็น `404` (`no_such_key`, `no_such_route`, `no_such_selector`)
+- `POST /hub/v1/settings`, `/hub/v1/keys`, `/hub/v1/routes` และ `/hub/v1/selectors` (พร้อมรูปแบบ `DELETE` ของมัน) เขียน `hub.json` ไฟล์เดียวกันผ่านการ validate, build และ atomic save แบบเดียวกับการแก้ backend และตอบ `restart_required: true` มีเพียงตัวฟังและคีย์ที่อ่านจาก environment (`token_env`) ที่ต้องรอรีสตาร์ตจริง; เส้นทางและตัวเลือกใช้ได้ตั้งแต่ request ถัดไป `POST /hub/v1/settings` รับ `bind`, `token_env`, `tls_cert`, `tls_key` และ `allow_plaintext`; บอดี้ของคีย์คือรายการ `keys[]` (`token_env`, ไม่เคยเป็น token; รับ `tpm`, `daily_tokens` และ `monthly_usd` ด้วย), บอดี้ของเส้นทางคือรายการ `routes[]`, และบอดี้ของตัวเลือกคือ `{"name","strategy","targets"}` `POST /hub/v1/keys/generate` สร้างคีย์สุ่ม `mmx_live_…` เก็บเฉพาะ hash และ prefix คืนคีย์ดิบครั้งเดียว และรับฟิลด์ขีดจำกัดชุดเดียวกัน (`rpm`, `daily_requests`, `tpm`, `daily_tokens`, `monthly_usd`) การลบชื่อที่ไฟล์ไม่มีจะเป็น `404` (`no_such_key`, `no_such_route`, `no_such_selector`) การเขียนที่จะทำให้ hub บังคับใช้คีย์โดยไม่เหลือคีย์ `admin` จะได้ `409` `no_admin_key`: คีย์แรกของ hub ที่ไม่ใช้คีย์ต้องมี `admin`
+- `POST /hub/v1/gateway` ใช้ทันทีและตอบ `{"ok":true}`; รับ `api_format`, `enable_openai`, `enable_anthropic`, `cors_origins`, `gateway`, `logging` และ `rag` `POST /hub/v1/models/{id}/settings` ก็ใช้ทันทีและรับ `enabled`, `aliases`, `max_context`, `temperature`, `max_tokens`, `priority`, `pricing`, `cache` และ `limit` `GET /hub/v1/config` คืนส่วน `rag` ที่มีผลจริงพร้อมค่าเริ่มต้นที่เติมแล้ว รวมถึง `keys`, `model_settings` และ `selectors`
+- `GET /hub/v1/analytics?range=24h|7d|30d|all` (ใช้คีย์ที่ถูกต้องอะไรก็ได้) คืนสรุปการใช้งานพร้อม `cost_usd`, `cache_hits`, `cost_usd` ต่อโมเดล/คีย์/series และฟิลด์ limit กับ usage ต่อคีย์ (`tpm_limit`, `tpm_used`, `daily_tokens_limit`, `daily_tokens_used`, `monthly_usd_limit`, `monthly_usd_used`)
+- ปลายทาง RAG ใช้ store ในเครื่องข้าง `hub.json` `POST /v1/rag/query` และ `POST /v1/vector_stores/{id}/search` ต้อง resolve โมเดล embedding ของ store ได้; ingest เอาโมเดลจาก `ingest_options.embedding.model` หรือ `rag.default_embedding_model` เส้นทาง admin ของ store ใช้ list, show และ delete (`no_such_store` เป็น `404`)
 - `POST /hub/v1/inflight/{id}/cancel` หยุดหนึ่ง request และตอบ `{"cancelled":"<id>"}` id มีรูปแบบ `<model>-<n>` แสดงอยู่ใน `GET /hub/v1/running` ใต้ `ids` ของโมเดลนั้นและในบรรทัด request log; `/` ใน id ของโมเดลจะกลายเป็น `_` เพื่อให้ id ยังเป็นพาธส่วนเดียว id ตายไปพร้อมโปรเซส: id จากก่อนรีสตาร์ตจะเป็น `404` พร้อม `inflight_not_found` เช่นเดียวกับการยกเลิก id เดิมครั้งที่สอง มีเพียง `/v1/chat/completions`, `/v1/embeddings`, `/v1/rerank` และ `/v1/responses` ที่ถูกติดตาม; เส้นทาง admin และ `/upstream` เป็นการเรียกของผู้ดูแลเอง
 
 มีเส้นทางอ่านสามเส้นทางที่รายงาน hub ที่กำลังทำงาน ทั้งหมดใช้คีย์ที่ถูกต้องอะไรก็ได้: `GET /hub/v1/running` (`loaded`, `inflight`, `limit` ของแต่ละโมเดล และ `ids` สด ๆ ที่ใช้ยกเลิก request ได้), `GET /hub/v1/logs?limit=N` (N บรรทัด log ล่าสุดของ hub เป็นข้อความ, ค่าเริ่มต้น 200, มากสุด 1000) และ `GET /hub/v1/metrics` (ข้อความ Prometheus: `modelmux_requests_total`, `modelmux_concurrency_inflight`, `modelmux_concurrency_rejected_total`)
@@ -224,11 +353,13 @@ id ขาเข้าถูกแปลงก่อนจะมีการส�
 | `model "m": path is empty` | ตั้งพาธของ GGUF |
 | `model "m": port 70000 out of range` | 1–65535 |
 | `port 18080 is used by both "a" and "b"` | หนึ่งพอร์ตต่อหนึ่งโมเดล ทั้งไฟล์ |
+| `port 18080 is held by another program; …` (ใน log ของ hub ตอนโมเดลเริ่ม) | หยุดโปรแกรมนั้นหรือเปลี่ยน `port` ของโมเดล hub จะไม่ส่ง request ไปยังเซิร์ฟเวอร์ที่ตัวเองไม่ได้เริ่ม |
 | `llamacpp "gpu": model "m" declares ram_mb 20000, more than budget_mb 16000` | ลด `ram_mb` หรือเพิ่มงบ |
 | `model "m": env key "BAD KEY" must match ^[A-Za-z_][A-Za-z0-9_]*$` | ชื่อตัวแปรแบบเชลล์ |
 | `model "m": check_path "/../x" must not hold ..` | พาธแบบ absolute ภายในเซิร์ฟเวอร์ โดยไม่มีการไต่พาธ |
 | `model "m": alias "q" is another model's id` | alias ห้ามเป็น id ของโมเดล และสองโมเดลแชร์ alias เดียวกันไม่ได้ |
 | `model "m": capability "tools" must be chat, embedding, rerank or vision` | ประกาศได้เพียงสี่อย่างนั้น |
+| `openai "x": capability "tools" must be chat, embedding, rerank or vision` | ประกาศได้เพียงสี่อย่างนั้น |
 | `model "m": protect is set but ram_mb is 0: …` | ประกาศ `ram_mb` หรือเอา `protect` ออก |
 | `node "desk": base_url "y" is not an http(s) URL` | ต้องมี scheme และ host |
 | `route: model "x" is not a model id` | ดูรูปแบบด้านบน |
@@ -241,6 +372,25 @@ id ขาเข้าถูกแปลงก่อนจะมีการส�
 | `key "laptop": scope has an empty entry` | ห้ามมีรายการว่างในลิสต์ |
 | `key "laptop": scope "model:qwen?": the pattern holds '?', …` | แพตเทิร์น `model:` ใช้ได้เฉพาะตัวอักษรของ id ของโมเดล และ `*` เท่านั้น |
 | `key "laptop": scope "loca" is not local, remote, admin, a backend name, or a model:<glob> pattern` | สะกดคำ scope ให้ถูก หรือเพิ่ม backend นั้น |
+| `key "laptop": tpm must not be negative` | `tpm` เป็น 0 หรือมากกว่า |
+| `key "laptop": daily_tokens must not be negative` | `daily_tokens` เป็น 0 หรือมากกว่า |
+| `key "laptop": monthly_usd must not be negative` | `monthly_usd` เป็น 0 หรือมากกว่า |
+| `key "laptop": monthly_usd must be finite` | ตัวเลขธรรมดา ไม่ใช่ NaN หรือ Inf |
+| `rag.chunk_chars must be between 128 and 32000` | 128–32000 (0 ใช้ค่าเริ่มต้น 2000) |
+| `rag.chunk_overlap_chars must not be negative` | 0 หรือมากกว่า |
+| `rag.chunk_overlap_chars must be less than chunk_chars` | ค่า overlap ต้องน้อยกว่าขนาด chunk |
+| `rag.max_file_bytes must be between 1024 and 67108864` | 1 KiB–64 MiB (0 ใช้ค่าเริ่มต้น 10 MiB) |
+| `rag.default_embedding_model "x" is not a model id` | ต้องมีรูปแบบ id แบบเดียวกับโมเดลในไฟล์ |
+| `model_settings "m": pricing.input_per_mtok must be between 0 and 1000000` | USD ต่อล้าน token, 0–1000000 |
+| `model_settings "m": pricing.output_per_mtok must be between 0 and 1000000` | USD ต่อล้าน token, 0–1000000 |
+| `model_settings "m": cache.ttl: …` | Go duration ระหว่าง `1s` ถึง `24h` |
+| `model_settings "m": cache.ttl must be between 1s and 24h` | ปรับ TTL ให้อยู่ในช่วง |
+| `model_settings "m": cache.max_entries must be between 1 and 10000` | 1–10000 |
+| `model_settings "m": cache.max_bytes must be between 1024 and 1073741824` | 1 KiB–1 GiB |
+| `selector "fast": strategy is empty; it must be pin, warm, least_busy, latency, or round_robin` | ระบุหนึ่งในห้ากลยุทธ์ |
+| `selector "fast": strategy "y" must be pin, warm, least_busy, latency, or round_robin` | ใช้หนึ่งในห้ากลยุทธ์ |
+| `selector "fast": target "x" is not a model id or alias this file configures; …` | แก้ id; ถ้าเป็นรายการ `openai` ให้ใส่ `prefix` หรือระบุโมเดลใน `models` |
+| `selector "fast": target "a" is on this machine and "b" is remote; …` | ให้เป้าหมายอยู่ฝั่งเดียวกัน หรือใช้ route ที่มีรายการ `on` |
 | `no backends configured` | เพิ่มอย่างน้อยหนึ่ง backend |
 
 เหล่านี้ปรากฏเฉพาะตอนมีบางอย่างเริ่มทำงาน:
@@ -251,6 +401,39 @@ id ขาเข้าถูกแปลงก่อนจะมีการส�
 | `anthropic "claude": ANTHROPIC_API_KEY is empty` | เช่นเดียวกัน สำหรับคีย์ของผู้ให้บริการ |
 | `bind "0.0.0.0:11435" is not loopback and MODELMUX_TOKEN is empty: refusing to serve without a token` | ตั้ง token หรือ bind แบบ loopback |
 | `no backend is usable: check the model paths in the configuration` | GGUF หายไปทั้งหมด; แก้พาธ |
+| `addr "0.0.0.0:11435" is not loopback and auth_mode is "none": refusing to serve the network without a key` | ตั้ง `auth_mode` เป็น `api_key` หรือเอา `-addr` ออก |
+
+เหล่านี้คือ HTTP refusal ที่ผู้เรียกแยกทางตาม (รูป error แบบ OpenAI: `error.type` / `error.code` / `error.message`):
+
+| code | สถานะ | เมื่อไหร่ / วิธีแก้ |
+|:--|:--|:--|
+| `untrusted_host` | 403 | เรียก hub ที่ไม่ใช้คีย์ด้วยชื่อโฮสต์อื่น; เพิ่มใน `cors_origins` หรือบังคับใช้คีย์ |
+| `cross_site` | 403 | เว็บอื่นเรียก hub ที่ไม่ใช้คีย์; เพิ่ม origin ใน `cors_origins` หรือบังคับใช้คีย์ |
+| `no_admin_key` | 409 | การเขียนจะทำให้ไม่มีใครจัดการ hub ได้; สร้างคีย์ `admin` ก่อน |
+| `key_tpm_limit` | 429 | คีย์ถึง `keys[].tpm` ในหน้าต่าง 60 วินาทีแล้ว; `Retry-After` คือวินาทีจนมีที่ว่าง |
+| `key_daily_tokens` | 429 | คีย์ถึง `keys[].daily_tokens` ของวันตามเวลาท้องถิ่นแล้ว; `Retry-After` คือวินาทีจนถึงเที่ยงคืนท้องถิ่น |
+| `key_monthly_budget` | 429 | คีย์ถึงค่าใช้จ่าย `keys[].monthly_usd` ของเดือนตามเวลาท้องถิ่นแล้ว (ต้องมี `pricing`); `Retry-After` คือวินาทีจนถึงเดือนท้องถิ่นถัดไป |
+| `rag_unavailable` | 503 | hub รันโดยไม่มีไฟล์ config จึงไม่มีโฟลเดอร์ RAG |
+| `no_such_store` | 404 | id ของ vector store ผิดรูปแบบหรือไม่รู้จัก |
+| `bad_rag_file` | 400 | ไม่มีชื่อไฟล์/ชื่อไม่ปลอดภัย, เนื้อหาไม่ใช่ base64, ว่าง, เกิน `rag.max_file_bytes`, หรือไม่มีข้อความ |
+| `embedding_model_required` | 400 | ไม่มีโมเดล embedding ใน request หรือใน `rag.default_embedding_model`, หรือ store ไม่มี |
+| `not_an_embedding_model` | 400 | โมเดลไม่ได้ให้บริการ embeddings |
+| `not_a_rerank_model` | 400 | โมเดลที่ระบุสำหรับ rerank ไม่ได้ให้บริการ rerank |
+| `vector_store_required` | 400 | ไม่มี `retrieval_config.vector_store_id`, ไม่ใช่ string, หรือไม่มี `retrieval_config` |
+| `unsupported_field` | 400 | `retrieval_config` ไม่ใช่ออบเจกต์หรือมีคีย์อื่นนอกจาก `vector_store_id`, `top_k`, `custom_llm_provider` |
+| `invalid_query` | 400 | ไม่มี `query`/`messages` หรือข้อความผู้ใช้ล่าสุดไม่มีข้อความ |
+| `rag_ingest_failed` | 502/500 | backend embedding หรือการเขียน store ล้มเหลว |
+| `rag_query_failed` | 502/500 | การอ่าน/ค้นหา store หรือ embedding ล้มเหลวระหว่างตอบ query |
+| `rag_rerank_failed` | 502 | backend rerank ล้มเหลว |
+| `rag_search_failed` | 502/500 | backend embedding หรือการอ่าน/ค้นหา store ล้มเหลวระหว่าง vector search |
+| `rag_store_failed` | 500 | การอ่าน store ฝั่ง admin ล้มเหลว |
+| `rag_delete_failed` | 500 | การลบ store ฝั่ง admin ล้มเหลว |
+
+เส้นทาง RAG ใช้ refusal มาตรฐานด้วย: `invalid_model` (400),
+`model_disabled` (403), `model_not_found` (404), `key_scope` (403),
+`backend_unreachable` (502), `daily_limit` (429), `paused` (503),
+`streaming_disabled` (400), `body_too_large` (413), `body_unreadable` (400)
+และ `invalid_json` (400)
 
 ## สูตรการตั้งค่า
 

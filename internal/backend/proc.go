@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"sync"
 	"time"
@@ -29,9 +30,16 @@ func execSpawn(bin string, args, env []string) (Process, error) {
 		cancel()
 		return nil, err
 	}
+	release, err := guardTree(cmd)
+	if err != nil {
+		// The model still serves; it only loses its cleanup after a hub crash.
+		slog.Warn("llama-server will outlive this hub if the hub is killed", "error", err)
+		release = func() {}
+	}
 	p := &osProc{cmd: cmd, done: make(chan struct{}), tail: tail, cancel: cancel}
 	go func() {
 		_ = cmd.Wait()
+		release()
 		// Wait has returned, so the watcher goroutine is gone and this cannot
 		// reach Cancel on a process that already exited.
 		cancel()
